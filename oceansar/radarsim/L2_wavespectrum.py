@@ -26,9 +26,10 @@ import drama.utils as drtls
 from matplotlib import colors
 from matplotlib.patches import Circle
 
-from drama.geo import inc_to_sr
-from drama.orbits.velocity import orbit_to_vel
+from oceansar.memory import memory_limited
 from oceansar import ocs_io as tpio
+from oceansar.ocs_io import product_metadata as metadata
+from oceansar.utils.plotting import finish_plot as finish_figure
 from oceansar import constants as const
 from oceansar.radarsim.xspec_compression import save_compressed_xspec
 from oceansar.l2_processing_core.cross_spectrum import (
@@ -76,6 +77,58 @@ def generate_sublook_data(proc_data, sublook_filter, rg_ml, az_ml,
                     sublook_data[chind], az_ml, axis=0)
 
     return sublook_data[:, az_slice, rg_slice]
+
+
+def wavespectrum_roi(image_shape, *, az0, pixel_spacing, scene_size,
+                     average_azimuth_shift=0., azimuth_guard=0):
+    """Locate the available scene within an SLC, then trim motion guards.
+
+    Parameters
+    ----------
+    image_shape : pair of int
+        Available SLC samples (azimuth, range).
+    az0 : float
+        Along-track coordinate of the first SLC row in metres.
+    pixel_spacing, scene_size : pair of float
+        Image spacing and requested scene size in metres (azimuth, range).
+        Ground range starts at column zero; scene azimuth is centred on zero.
+    average_azimuth_shift : float, optional
+        Predicted mean motion displacement of the scene in metres.
+    azimuth_guard : int, optional
+        Samples discarded at both available azimuth edges for velocity spread.
+
+    Returns
+    -------
+    azimuth_slice, range_slice : slice
+        Bounded, nonempty selections with at least two pixels per axis.
+
+    Raises
+    ------
+    ValueError
+        Geometry is invalid or no usable region remains after clipping/guards.
+    """
+    shape = np.asarray(image_shape)
+    spacing, scene = np.asarray(pixel_spacing, float), np.asarray(scene_size, float)
+    if (shape.shape != (2,) or spacing.shape != (2,) or scene.shape != (2,)
+            or not np.all(np.isfinite(shape)) or np.any(shape < 2)
+            or np.any(shape != shape.astype(int))
+            or not np.all(np.isfinite(spacing)) or np.any(spacing <= 0)
+            or not np.all(np.isfinite(scene)) or np.any(scene <= 0)
+            or not np.isfinite(az0) or not np.isfinite(average_azimuth_shift)
+            or not np.isfinite(azimuth_guard) or azimuth_guard < 0
+            or azimuth_guard != int(azimuth_guard)):
+        raise ValueError('Invalid wave-spectrum ROI geometry or azimuth guard')
+    start = int(np.floor((-az0-scene[0]/2+average_azimuth_shift)/spacing[0]))
+    stop = int(np.ceil((-az0+scene[0]/2+average_azimuth_shift)/spacing[0]))
+    # A ScanSAR SLC can be shorter than the displaced scene. Clip before
+    # applying guards: a negative NumPy slice start would otherwise wrap to
+    # the end of the SLC and silently produce an empty sublook image.
+    start = int(np.clip(start, 0, shape[0]))+int(azimuth_guard)
+    stop = int(np.clip(stop, 0, shape[0]))-int(azimuth_guard)
+    range_stop = min(int(np.ceil(scene[1]/spacing[1])), int(shape[1]))
+    if stop-start < 2 or range_stop < 2:
+        raise ValueError('No usable wave-spectrum ROI after clipping to the SLC and trimming motion guards')
+    return slice(start, stop), slice(0, range_stop)
 
 
 def welch_xspec(int_fwd, int_bwd, imgpar, remove_outliers=True,
@@ -269,14 +322,15 @@ def plot_xspec(kx, ky, xspec, ref_xspec=None, vmax=10, vmin=None, avg=3, imag=Tr
     cb2.ax.set_xlabel(im2units, labelpad=10)
     return fig, axs
 
-def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=10, xvmin=None, xivmax=None, kymax=0.05, kxmax=0.075):
+@memory_limited
+def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=10, xvmin=None, xivmax=None, kymax=0.05, kxmax=0.075, *, plot_show=False):
 
     """Estimate wave cross-spectra from multilooked Doppler sublook intensities.
 
     Parameters
     ----------
     cfg_file : str or path-like
-        Configuration supplying radar geometry and L2_wavespectrum sublook,
+        Configuration supplying L2_wavespectrum sublook,
         multilook, Welch averaging, outlier-removal and plotting controls.
     proc_output_file : str or path-like
         Complex ProcFile SLC with axes (channel, polarization, azimuth, range).
@@ -302,12 +356,20 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
     kxmax : float, optional
         Reserved x-wavenumber display limit in cycles/m. Currently not
         forwarded to the plotting helper.
+    plot_show : bool, optional
+        Display enabled figures while also saving them if configured. Enabled
+        unsaved figures are displayed automatically. All figures are closed.
 
     Returns
     -------
     None
-        Write the cross-spectrum dataset and configured figures. If no valid
-        multilook region remains after trimming, return without a dataset.
+        Write the cross-spectrum dataset and configured figures.
+
+    Raises
+    ------
+    ValueError
+        The displaced scene has no usable overlap with the SLC after motion
+        guards, or spectral inputs/controls are invalid.
     """
     print('-------------------------------------------------------------------')
     print(time.strftime("- OCEANSAR L2 Wavespectra: [%Y-%m-%d %H:%M:%S]", time.localtime()))
@@ -318,24 +380,6 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
     ## CONFIGURATION FILE
     cfg = tpio.ConfigFile(cfg_file)
 
-    # SAR
-    inc_angle = np.deg2rad(cfg.mode.inc_angle)
-    f0 = cfg.sar.f0
-    prf = cfg.mode.prf
-    num_ch = cfg.sar.num_ch
-    # ant_L = cfg.sar.ant_L
-    alt = cfg.sar.alt
-    v_ground = cfg.sar.v_ground
-    rg_bw = cfg.mode.rg_bw
-    over_fs = cfg.mode.over_fs
-    pol = cfg.mode.pol
-    if pol == 'DP':
-        polt = ['hh', 'vv']
-    elif pol == 'hh':
-        polt = ['hh']
-    else:
-        polt = ['vv']
-        # L2 wavespectrum
     rg_ml = cfg.L2_wavespectrum.rg_ml
     az_ml = cfg.L2_wavespectrum.az_ml
     krg_ml = cfg.L2_wavespectrum.krg_ml
@@ -351,19 +395,22 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
     n_sublook = cfg.L2_wavespectrum.n_sublook
     sublook_weighting = cfg.L2_wavespectrum.sublook_az_weighting
 
-    ## CALCULATE PARAMETERS
-    if v_ground == 'auto':
-        v_ground = orbit_to_vel(alt, ground=True, inc=inc_angle)
-    k0 = 2.*np.pi*f0/const.c
-    rg_sampling = rg_bw*over_fs
-
-    # # PROCESSED RAW DATA
-    # proc_content = tpio.ProcFile(proc_output_file, 'r')
-    # proc_data = proc_content.get('slc*')
-    # proc_content.close()
     # PROCESSED DATA
     proc_content = tpio.ProcFile(proc_output_file, 'r')
     proc_data = proc_content.get('slc*')
+    polt = metadata.polarizations(proc_content.__file__, proc_data.shape[1], cfg)
+    acquisition_prf = metadata.scalar(proc_content.__file__, 'prf', positive=True)
+    operation_mode = metadata.acquisition_mode(proc_content.__file__, cfg)
+    proc_bw = getattr(proc_content.__file__, 'processed_doppler_bandwidth_hz', None)
+    if proc_bw is None and 'dc_processing_frequency' in proc_content.__file__.variables:
+        frequencies = proc_content.get('dc_processing_frequency')
+        support = proc_content.get('dc_processing_power') > 0
+        if np.count_nonzero(support) > 1:
+            proc_bw = np.ptp(frequencies[support]) + np.median(np.diff(frequencies))
+    if proc_bw is None:
+        raise ValueError('SLC must record its processed Doppler bandwidth; refocus the raw data')
+    if not np.isfinite(proc_bw) or proc_bw <= 0:
+        raise ValueError('SLC processed Doppler bandwidth must be positive and finite')
     sr0 = proc_content.get('sr0')
     #print(f"Read sr0 from proc file: {sr0}")
     az0 = proc_content.get('az0')
@@ -372,8 +419,10 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
     b_ati = proc_content.get('b_ati')
     b_xti = proc_content.get('b_xti')
     f0 = proc_content.get('f0')
-    prf = proc_content.get('prf')
-    num_ch = proc_content.get('num_ch')
+    prf = metadata.azimuth_sampling(proc_content.__file__)
+    num_ch = proc_data.shape[0]
+    if metadata.scalar(proc_content.__file__, 'num_ch', positive=True) != num_ch:
+        raise ValueError('SLC num_ch header does not match the channel dimension')
     rg_bw = proc_content.get('rg_bw')
     rg_sampling = proc_content.get('rg_sampling')
     v_ground = proc_content.get('v_ground')
@@ -383,7 +432,7 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
     proc_content.close()
     # OCEAN SURFACE
     surface = OceanSurface()
-    surface.load(ocean_file, compute=['D', 'V'])
+    surface.load(ocean_file, compute=['V'])
     surface.t = 0.
 
     # OTHER INITIALIZATIONS
@@ -393,7 +442,7 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
         plt.rc('text', usetex=True)
 
     # Create plots directory
-    plot_path = os.path.dirname(output_file) + os.sep + plot_path
+    plot_path = os.path.join(os.path.dirname(output_file), plot_path)
     if plot_save:
         if not os.path.exists(plot_path):
             os.makedirs(plot_path)
@@ -408,32 +457,28 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
     v_radial_surf_std = np.std(v_radial_surf)
 
     # Expected mean azimuth shift
-    sr0 = inc_to_sr(inc_angle, alt)
     avg_az_shift = - v_radial_surf_mean / v_ground * sr0
     std_az_shift = v_radial_surf_std / v_ground * sr0
 
 
     print('Starting Wavespectrum processing...')
 
-    # Get dimensions & calculate region of interest
-    rg_span = surface.Lx
-    az_span = surface.Ly
+    # Only scene dimensions and velocity statistics are needed below. Release
+    # the large Fourier/surface grids before generating all sublook images.
+    rg_span, az_span = float(surface.Lx), float(surface.Ly)
+    del surface, v_radial_surf
     rg_size = proc_data[0].shape[2]
     az_size = proc_data[0].shape[1]
 
-    # Note: RG is projected, so plots are Ground Range
-    rg_min = 0
-    rg_max = int(rg_span/(const.c/2./rg_sampling/np.sin(inc_angle)))
-    # az_min = int(az_size/2. + (-az_span/2. + avg_az_shift)/(v_ground/prf))
-    # az_max = int(az_size/2. + (az_span/2. + avg_az_shift)/(v_ground/prf))
-    az_min = int((-az0 -az_span/2. + avg_az_shift)/(v_ground/prf))
-    az_max = int((-az0 + az_span/2. + avg_az_shift)/(v_ground/prf))
     az_guard = int(std_az_shift / (v_ground / prf))
-    az_min = az_min + az_guard
-    az_max = az_max - az_guard
-    if (az_max - az_min) < (2 * az_guard - 10):
-        print('Not enough edge-effect free image')
-        return
+    az_roi, rg_roi = wavespectrum_roi(
+        (az_size, rg_size), az0=float(az0),
+        pixel_spacing=(float(az_grid_spacing), float(grg_grid_spacing)),
+        scene_size=(az_span, rg_span), average_azimuth_shift=float(avg_az_shift),
+        azimuth_guard=az_guard)
+    az_min, az_max = az_roi.start, az_roi.stop
+    rg_min, rg_max = rg_roi.start, rg_roi.stop
+    print(f'Wave-spectrum SLC ROI: azimuth [{az_min}:{az_max}], range [{rg_min}:{rg_max}]')
 
     # Adaptive coregistration
     # all of this is not needed
@@ -477,9 +522,7 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
 
     ## Wave spectra computation
     ## Processed Doppler bandwidth
-    proc_bw = cfg.processing.doppler_bw
-    PRF = cfg.mode.prf
-    fa = sp.fft.fftfreq(proc_data_rshp[1], 1/PRF)
+    fa = sp.fft.fftfreq(proc_data_rshp[1], 1/prf)
     # Filters
     sublook_filt = []
     sublook_bw = proc_bw / n_sublook
@@ -571,11 +614,15 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
             'source_slc': os.path.abspath(proc_output_file),
             'incidence_angle': float(inc_angle),
             'radar_frequency': float(f0),
-            'prf': float(prf),
+            'prf': float(acquisition_prf),
+            'az_sampling': float(prf),
+            'processed_doppler_bandwidth_hz': float(proc_bw),
+            'acquisition_mode': operation_mode,
             'ground_velocity': float(v_ground),
             'range_pixel_spacing': float(delta_rg),
             'azimuth_pixel_spacing': float(delta_az),
             'sublook_count': int(n_sublook),
+            'slc_roi_samples': [az_min, az_max, rg_min, rg_max],
         })
     xspec_dataset['wxspec'].attrs['long_name'] = (
         'Welch cross-spectrum of sublook intensities')
@@ -597,6 +644,8 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
     print(f"Saved compressed cross-spectra to {output_file}")
 
 
+    image_extent = [(rg_min-.5)*grg_grid_spacing, (rg_max-.5)*grg_grid_spacing,
+                    az0+(az_min-.5)*az_grid_spacing, az0+(az_max-.5)*az_grid_spacing]
     # PROCESSED AMPLITUDE
     if plot_proc_ampl:
         for pind in range(npol):
@@ -606,14 +655,13 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
             plt.imshow(drtls.db(i_all[pind]), aspect='equal',
                        origin='lower',
                        vmin=drtls.db(np.max(i_all[pind]))-20,
-                       extent=[0., rg_span, 0., az_span], interpolation='nearest',
+                       extent=image_extent, interpolation='nearest',
                        cmap='viridis')
             plt.xlabel('Ground range [m]')
             plt.ylabel('Azimuth [m]')
             plt.title("Amplitude")
             plt.colorbar()
-            plt.savefig(save_path)
-            plt.close()
+            finish_figure(plt.gcf(), save_path, save=plot_save, show=plot_show)
 
             save_path = (plot_path + os.sep + 'amp_' + polt[pind]+
                          '.' + plot_format)
@@ -624,14 +672,13 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
             plt.imshow(int_img, aspect='equal',
                        origin='lower',
                        vmin=vmin, vmax=vmax,
-                       extent=[0., rg_span, 0., az_span], interpolation='nearest',
+                       extent=image_extent, interpolation='nearest',
                        cmap='viridis')
             plt.xlabel('Ground range [m]')
             plt.ylabel('Azimuth [m]')
             plt.title("Amplitude")
             plt.colorbar()
-            plt.savefig(save_path)
-            plt.close()
+            finish_figure(plt.gcf(), save_path, save=plot_save, show=plot_show)
 
     # Plot the first channel/polarization for each sublook pair.
     if plot_spectrum:
@@ -648,8 +695,7 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
                 save_path = os.path.join(
                     plot_path,
                     f'xspec_{ind1 + 1}{ind2 + 1}.{plot_format}')
-                fig.savefig(save_path)
-                plt.close(fig)
+                finish_figure(fig, save_path, save=plot_save, show=plot_show)
 
 
 
