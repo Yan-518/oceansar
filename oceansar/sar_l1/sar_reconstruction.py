@@ -1,5 +1,6 @@
 import json
 import numpy as np
+from drama import utils as drtls
 from oceansar import ocs_io as tpio
 from scipy.signal import resample_poly
 from oceansar import constants as const
@@ -7,7 +8,9 @@ from oceansar.ocs_io import product_metadata as metadata
 from oceansar.utils import geometry as geo
 from oceansar.sar_l1.sar_processor import make_geohistory, mean_orbital_velocity
 #create a function
-def raw_reconstr(cfg, raw_output_file, reconstr_output_file, K, channel_ids = [0, 1, 2, 3, 4], downsample = True):
+def raw_reconstr(cfg, raw_output_file, reconstr_output_file, K,
+                 channel_ids=[0, 1, 2, 3, 4], upsample_factor=1,
+                 downsample_factor=None):
     # Load config and raw data
     """Reconstruct an azimuth-oversampled raw signal from along-track channels.
 
@@ -23,20 +26,24 @@ def raw_reconstr(cfg, raw_output_file, reconstr_output_file, K, channel_ids = [0
         channel transfer matrices.
     reconstr_output_file : str or path-like
         Destination RawFile with complex sample shape
-        (1, 1, number_of_channels * input_azimuth_samples, range_samples).
-        The original acquisition PRF and reconstructed azimuth sampling rate
-        are both recorded in the product metadata.
+        (1, 1, output_azimuth_samples, range_samples). The original
+        acquisition PRF and reconstructed azimuth sampling rate are both
+        recorded in the product metadata.
     K: int
         Number of ambiguities to be reconstructed. The output azimuth sample count is
-        ``K * input_azimuth_samples``. The output azimuth sampling rate is
+        ``K * input_azimuth_samples`` before decimation, at a sampling rate of
         ``K * input_PRF``. The output azimuth frequency grid is
         ``[-K/2 * input_PRF, K/2 * input_PRF]``.
     channel_ids : sequence of int, optional
         Input channels used for reconstruction. The selected IDs are saved as
         the ``ids_ch`` product variable.
-    downsample : bool, optional
-        If True, the reconstructed signal is downsampled to the original azimuth sample count. 
-        The output azimuth sampling rate is the same as the input PRF.
+    upsample_factor : int, optional
+        Integer interpolation factor applied after reconstruction. Defaults
+        to 1.
+    downsample_factor : int, optional
+        Integer decimation factor applied after reconstruction. Defaults to K.
+        The output sampling rate is
+        ``K * upsample_factor / downsample_factor * input_PRF``.
 
     Returns
     -------
@@ -93,6 +100,17 @@ def raw_reconstr(cfg, raw_output_file, reconstr_output_file, K, channel_ids = [0
     N_az = raw_data.shape[2]
     N_rg = raw_data.shape[3]
     assert 1 <= K <= N_ch, "K must be between 1 and N_ch"
+    if downsample_factor is None:
+        downsample_factor = K
+    for name, factor in (
+            ('upsample_factor', upsample_factor),
+            ('downsample_factor', downsample_factor)):
+        if (isinstance(factor, (bool, np.bool_))
+                or not isinstance(factor, (int, np.integer))
+                or factor < 1):
+            raise ValueError(f"{name} must be a positive integer")
+    upsample_factor = int(upsample_factor)
+    downsample_factor = int(downsample_factor)
     # # construct transfer function in frequency domain, eq13 (Krieger et al, 2004)
     f_dop = np.fft.fftshift(np.fft.fftfreq(raw_data.shape[2], d=1./prf))
     k_start = np.ceil(-K / 2 - f_dop / prf).astype(int)
@@ -156,22 +174,22 @@ def raw_reconstr(cfg, raw_output_file, reconstr_output_file, K, channel_ids = [0
 
     # Convert to the azimuth domain
     upsample_signal = np.fft.ifft(np.fft.ifftshift(full_spectrum, axes=0), axis=0)
-    # add the dimension of polarization, number of channels
-    if downsample:
-        downsample_signal = resample_poly(
+    if upsample_factor > 1 or downsample_factor > 1:
+        resampled_signal = resample_poly(
             upsample_signal,
-            up=1,
-            down=K,
+            up=upsample_factor,
+            down=downsample_factor,
             axis=0
             )
-        reconstr_data = downsample_signal[None, None, :, :]
+        reconstr_data = resampled_signal[None, None, :, :]
     else:
         reconstr_data = upsample_signal[None, None, :, :]
-        source_az = np.arange(N_az)
-        output_az = np.arange(N_out) / K
+    output_az = (
+        np.arange(reconstr_data.shape[2]) * downsample_factor
+        / (K * upsample_factor)
+    )
     print('Reconstruction completed!')
-    # These vectors follow the azimuth sample grid, so interpolate them to
-    # match the reconstructed signal's increased sample count.
+    # Map output samples back onto the original azimuth sample grid.
     sr_pt = np.ma.asarray(raw_file.get('sr_pt'))
     if (sr_pt.shape != (N_az,) or np.ma.is_masked(sr_pt)
             or not np.isfinite(sr_pt).all()):
@@ -216,29 +234,23 @@ def raw_reconstr(cfg, raw_output_file, reconstr_output_file, K, channel_ids = [0
     reconstr_file.set('f0', f0)
     reconstr_file.set('num_ch', reconstr_data.shape[1])
     reconstr_file.set('ant_L', ant_L)
-    # REVIEW (Yan Yuan): after separating the two rates above, output headers:
-    # output_rate = sample_rate if downsample else K*sample_rate
-    # metadata.write_sampling(reconstr_file.__file__, output_rate, acquisition_prf)
-    if downsample:
-        metadata.write_sampling(reconstr_file.__file__, prf, prf)
-        reconstr_file.set('sr_pt', sr_pt)
-        # REVIEW (Yan Yuan): output has one polarization, but dual-pol nrcs_avg
-        # has two rows and raises a broadcasting error here. Suggested replacement:
-        # reconstr_file.set('NRCS_avg', nrcs_avg[:1, :])
-        reconstr_file.set('NRCS_avg', nrcs_avg)
-    else:
-        metadata.write_sampling(reconstr_file.__file__, K * prf, prf)
-        # REVIEW (Yan Yuan): output_az extends beyond source_az[-1] by (K-1)/K.
-        # np.interp holds sr_pt constant for these last samples. Prefer evaluating
-        # the saved range model on output times. A fallback linear extrapolation
-        # (requires N_az >= 2 and validation of endpoint accuracy) would be:
-        # sr_pt_out = np.interp(output_az, source_az, sr_pt)
-        # tail = output_az > source_az[-1]
-        # sr_pt_out[tail] = (sr_pt[-1] + (output_az[tail]-source_az[-1])
-        #                    * (sr_pt[-1]-sr_pt[-2]))
-        # reconstr_file.set('sr_pt', sr_pt_out)
-        reconstr_file.set('sr_pt', np.interp(output_az, source_az, sr_pt))
-        reconstr_file.set('NRCS_avg', np.interp(output_az, source_az, nrcs_avg[0])[None, :])
+    output_sample_rate = K * prf * upsample_factor / downsample_factor
+    metadata.write_sampling(
+        reconstr_file.__file__, output_sample_rate, prf)
+    sr_pt_output = drtls.quadresample(
+        sr_pt, output_az, extrapolate=True)
+    if sr_pt_output.shape != (reconstr_data.shape[2],):
+        raise ValueError(
+            'Resampled sr_pt does not match reconstructed azimuth samples')
+    reconstr_file.set('sr_pt', sr_pt_output)
+    # Reconstruction writes only the first polarization.
+    nrcs_avg_output = drtls.linresample(
+        nrcs_avg[:1], output_az, axis=1, extrapolate=True)
+    if nrcs_avg_output.shape != (1, reconstr_data.shape[2],):
+        raise ValueError(
+            'Resampled NRCS_avg does not match reconstructed azimuth samples')
+    reconstr_file.set(
+        'NRCS_avg', nrcs_avg_output)
     reconstr_file.set('v_ground', v_ground)
     reconstr_file.set('az0', az0)
     reconstr_file.set('orbit_alt', alt)
