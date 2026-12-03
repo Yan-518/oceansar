@@ -46,6 +46,23 @@ Standalone processing, retaining the system raw file for inspection:
 python -m oceansar.radarsim.sar_system_errors -c par/sim_example_rosel.cfg
 ```
 
+## Diagnostic figures
+
+ScanSAR focusing saves the range coordinate (`scansar_slant_range`), the
+geometric burst span (`scansar_burst_doppler_bandwidth`), and its margin relative to
+the processed common band (`scansar_doppler_bandwidth_margin`) in the SLC.
+The span uses the acquired burst duration and the hyperbolic range model for
+a target at burst center. With `plot_save` or `plot_show` enabled, the
+`plot_scansar_doppler_bandwidth` figure displays both bandwidths and the margin.
+
+In `[processing]`, `scansar_doppler_bw_limit=400` caps the processed ScanSAR
+bandwidth at 400 Hz for that run. Omit the limit to use the mode's `proc_bw`.
+When the minimum burst-to-processed bandwidth ratio over the retained swath
+exceeds `scansar_hybrid_min_bandwidth_ratio` (default `1.1`), the focuser uses
+a beam-centred aperture where it fits and rests it against the appropriate
+burst edge elsewhere. The ratio, threshold and deramp model are saved in the
+SLC. A smaller bandwidth trades azimuth resolution for aperture placement.
+
 `sar_raw` no longer takes the unused `errors_file` and `reuse_errors_file`
 arguments. Its interface is `sar_raw(cfg_file, output_file, ocean_file,
 reuse_ocean_file=False, plot_save=True, bistatic=False, dau=0)`.
