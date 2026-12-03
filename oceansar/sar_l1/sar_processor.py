@@ -758,6 +758,72 @@ def scansar_deramp_phase(az_size, slant_range, az0, prf,
             / (instantaneous_range + slant_range))
 
 
+def scansar_burst_doppler_bandwidth(slant_range, burst_duration, v_eff, wavelength):
+    """Return the geometric Doppler span in Hz for a burst-centred target.
+
+    Evaluate the hyperbolic range model at the two burst gate edges. The
+    result approaches |Ka| times the burst duration for short bursts.
+    """
+    edge_range = np.hypot(slant_range, v_eff * burst_duration / 2.)
+    return 2. * v_eff**2 * burst_duration / (wavelength * edge_range)
+
+
+def _hybrid_deramp_offsets(times, ranges, v_eff, wavelength, start, stop, bandwidth):
+    # Invert the geometric Doppler at half the selected bandwidth to find
+    # when a beam-centred aperture first fits fully inside the burst.
+    fraction = wavelength * bandwidth / (4. * v_eff)
+    half_length = ranges * fraction / np.sqrt(1. - fraction**2)
+    half_duration = half_length / v_eff
+    offset = v_eff * (times - np.clip(times, start + half_duration, stop - half_duration))
+    return offset, -np.copysign(half_length, offset)
+
+
+def scansar_hybrid_deramp_phase(times, ranges, v_eff, wavelength, start, stop, bandwidth):
+    """Integrate the selected geometric band centre with a flat stripmap core."""
+    offset, join = _hybrid_deramp_offsets(
+        times, ranges, v_eff, wavelength, start, stop, bandwidth)
+    join_range = np.hypot(ranges, join)
+    range_sum = np.hypot(ranges, join + offset) + join_range
+    # Rationalized range difference minus the tangent at the join.
+    return (4. * np.pi / wavelength) * offset * (
+        (2. * join + offset) / range_sum - join / join_range)
+
+
+def scansar_hybrid_deramp_frequency(times, ranges, v_eff, wavelength, start, stop, bandwidth):
+    """Return the derivative of the hybrid deramp phase in cycles per second."""
+    offset, join = _hybrid_deramp_offsets(
+        times, ranges, v_eff, wavelength, start, stop, bandwidth)
+    position = join + offset
+    return (2. * v_eff / wavelength) * (
+        position / np.hypot(ranges, position) - join / np.hypot(ranges, join))
+
+
+def plot_scansar_doppler_bandwidth(slant_range, burst_bandwidth,
+                                  processed_bandwidth, burst_duration, path,
+                                  *, save, show=False, hybrid_threshold=None):
+    """Report the common-band width and the geometric burst support by range."""
+    figure, (band, margin) = plt.subplots(
+        2, 1, sharex=True, figsize=(7.5, 5.5), layout='constrained')
+    range_km = slant_range / 1000.
+    band.plot(range_km, burst_bandwidth, label='Geometric burst support')
+    band.axhline(processed_bandwidth, color='0.25', linestyle='--',
+                 label='Processed common band')
+    band.set(title=f'ScanSAR Doppler bandwidth ({burst_duration:.3f} s burst)',
+             ylabel='Bandwidth [Hz]')
+    band.legend()
+    margin.plot(range_km, burst_bandwidth - processed_bandwidth)
+    margin.axhline(0., color='0.25', linestyle='--')
+    if hybrid_threshold is not None:
+        margin.axhline((hybrid_threshold - 1.) * processed_bandwidth,
+                       color='0.35', linestyle=':', label='Hybrid threshold')
+        margin.legend()
+    margin.set(xlabel='Slant range [km]', ylabel='Burst − processed [Hz]')
+    margin.ticklabel_format(axis='x', useOffset=False)
+    for axes in (band, margin):
+        axes.grid(alpha=.25)
+    finish_plot(figure, path, save=save, show=show, dpi=160)
+
+
 def stripmap_azimuth_focus(data, ph_ac, common_band_filter, *, workers=None):
     """Return stripmap SLC samples with the same shape as complex data.
 
@@ -957,8 +1023,8 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
     receiver noise or delete its input. The caller orchestrates those steps.
     ScanSAR processing.reramp selects whether to restore the azimuth phase
     ramp after deramped focusing; the stored phase reference matters for DC.
-    ScanSAR SLCs also store burst timing and response-model power weights
-    for downstream Doppler sensitivity correction.
+    ScanSAR SLCs also store burst timing, Doppler bandwidth by range, and
+    the selected deramp model for downstream Doppler sensitivity correction.
     The acquired mode image_length (metres) caps the ScanSAR output extent.
     By default shorter scenes are retained at their own length; setting
     processing.scansar_full_image=True retains the full nominal image instead.
@@ -1049,6 +1115,21 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
             sr_pt = raw_file.get('sr_pt')
     finally:
         raw_file.close()
+    if operation_mode == 'scansar':
+        limit = getattr(cfg.processing, 'scansar_doppler_bw_limit', 'None')
+        if limit is not None and not (isinstance(limit, str) and limit.lower() == 'none'):
+            if (isinstance(limit, (bool, np.bool_))
+                    or not isinstance(limit, (int, float, np.integer, np.floating))
+                    or not np.isfinite(limit) or limit <= 0.):
+                raise ValueError('processing.scansar_doppler_bw_limit must be positive in Hz or None')
+            doppler_bw = min(doppler_bw, limit)
+        cfg.processing.doppler_bw = doppler_bw
+        hybrid_threshold = getattr(cfg.processing, 'scansar_hybrid_min_bandwidth_ratio', 1.1)
+        if (isinstance(hybrid_threshold, (bool, np.bool_))
+                or not isinstance(hybrid_threshold, (int, float, np.integer, np.floating))
+                or not np.isfinite(hybrid_threshold) or hybrid_threshold < 1.):
+            raise ValueError('processing.scansar_hybrid_min_bandwidth_ratio must be finite and at least 1')
+    processed_bandwidth = float(min(doppler_bw, prf))
     inc_angle_rad = np.asarray(np.deg2rad(inc_angle)).item()
     ghist = make_geohistory(cfg, inc_angle_rad)
     v_eff = estimate_effective_velocity(cfg, inc_angle_rad, ghist=ghist)
@@ -1065,6 +1146,19 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
     print("Range-dependent azimuth compression: %s" %
           range_dependent_azimuth)
     print("SAR operating mode: %s" % operation_mode)
+
+    if operation_mode == 'scansar':
+        burst_duration = raw_data.shape[-2] / prf
+        burst_start = az0 / v_ground - .5 / prf
+        burst_stop = burst_start + burst_duration
+        output_slant_range = sr0 + np.arange(raw_data.shape[-1]) * const.c / (2. * rg_sampling)
+        burst_bandwidth = scansar_burst_doppler_bandwidth(
+            output_slant_range, burst_duration, v_eff, l0)
+        min_bandwidth_ratio = float(burst_bandwidth.min() / processed_bandwidth)
+        use_hybrid = min_bandwidth_ratio > hybrid_threshold
+        print(f"ScanSAR deramp: {'hybrid' if use_hybrid else 'burst-centred'} "
+              f"(minimum burst/processed bandwidth ratio {min_bandwidth_ratio:.3f}, "
+              f"threshold {hybrid_threshold:g})")
 
     # OTHER INITIALIZATIONS
     # Create plots directory
@@ -1162,7 +1256,15 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
                 ph_ac = ph_ac_reference
             common_band_filter = azimuth_common_band_filter(
                 fa, doppler_bw, az_weighting)
-            if operation_mode == 'scansar':
+            if operation_mode == 'scansar' and use_hybrid:
+                image_times = processing_az0 / v_ground + np.arange(az_size) / prf
+                # Only image range bins participate in the criterion. For
+                # padded columns use the farthest retained phase geometry.
+                phase_ranges = np.minimum(slant_range, output_slant_range[-1])
+                deramp_phase = scansar_hybrid_deramp_phase(
+                    image_times[:, None], phase_ranges[None, :], v_eff, l0,
+                    burst_start, burst_stop, processed_bandwidth)
+            elif operation_mode == 'scansar':
                 deramp_phase = scansar_deramp_phase(
                     az_size, slant_range, processing_az0, prf,
                     v_ground, v_eff, l0)
@@ -1300,7 +1402,7 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
     antennas.save(proc_file.__file__)
     metadata.write_sampling(proc_file.__file__, prf, acquisition_prf)
     metadata.write_geometry(proc_file.__file__, cfg, labels)
-    proc_file.__file__.processed_doppler_bandwidth_hz = float(min(doppler_bw, prf))
+    proc_file.__file__.processed_doppler_bandwidth_hz = processed_bandwidth
     proc_file.set('v_ground', v_ground)
     proc_file.set('v_orbit', v_orbit)
     proc_file.set('az0', output_az0)
@@ -1320,6 +1422,9 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
     proc_file.__file__.range_fft_minimum_size = int(minimum_rg_size)
     proc_file.__file__.range_migration_guard_samples = int(range_guard)
     if operation_mode == 'scansar':
+        proc_file.__file__.scansar_deramp_model = 'hybrid' if use_hybrid else 'burst_centered'
+        proc_file.__file__.scansar_hybrid_min_bandwidth_ratio = float(hybrid_threshold)
+        proc_file.__file__.scansar_min_burst_to_processed_bandwidth_ratio = min_bandwidth_ratio
         proc_file.__file__.scansar_full_image = int(getattr(
             cfg.processing, 'scansar_full_image', False))
         proc_file.__file__.output_azimuth_length_m = slc.shape[2]*v_ground/prf
@@ -1332,7 +1437,24 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
             frequencies=fa, beam_pattern=beam_pattern, common_band_filter=common_band_filter,
             v_eff=v_eff, raw_az0=float(az0), raw_az_size=raw_data.shape[-2],
             fs_az=float(prf), v_ground=float(v_ground))
+        for name, values, units, description in (
+                ('scansar_slant_range', output_slant_range, 'm',
+                 'Closest-approach slant range of each SLC range bin'),
+                ('scansar_burst_doppler_bandwidth', burst_bandwidth, 'Hz',
+                 'Geometric Doppler span between acquired burst gate edges for '
+                 'a burst-centred target, before antenna weighting or sampling limits'),
+                ('scansar_doppler_bandwidth_margin', burst_bandwidth - processed_bandwidth, 'Hz',
+                 'Geometric burst Doppler bandwidth minus processed_doppler_bandwidth_hz')):
+            variable = proc_file.__file__.createVariable(name, 'f8', ('rg_dim',))
+            variable.units = units
+            variable.long_name = description
+            variable[:] = values
     proc_file.close()
+    if operation_mode == 'scansar' and (plot_save or plot_show):
+        plot_scansar_doppler_bandwidth(
+            output_slant_range, burst_bandwidth, processed_bandwidth, burst_duration,
+            os.path.join(plot_path, f'plot_scansar_doppler_bandwidth.{plot_format}'),
+            save=plot_save, show=plot_show, hybrid_threshold=hybrid_threshold)
 
     print('-----------------------------------------')
     print(time.strftime(

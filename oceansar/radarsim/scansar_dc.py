@@ -140,6 +140,8 @@ def scansar_response_model(cfg, reader):
                      start=float(source.dc_burst_start_s), stop=float(source.dc_burst_stop_s),
                      geometry_valid=bool(source.dc_response_range_dependent),
                      provenance='saved SLC processing and burst model')
+        if getattr(source, 'scansar_deramp_model', '') == 'hybrid':
+            model['hybrid_bandwidth'] = float(source.processed_doppler_bandwidth_hz)
     else:
         if cfg is None:
             raise ValueError('ScanSAR DC correction needs saved SLC response metadata or its focusing configuration')
@@ -206,10 +208,17 @@ def _spectral_nodes(model, times, ranges, lag, samples, shift=0.):
     wavelength = constants.c/model['f0']
     velocity = model['v_eff']
     rate = lambda t: 2*velocity**2*t/(wavelength*np.hypot(ranges, velocity*t))
-    # A target at eta has raw Doppler -d phi(t_raw-eta)/dt. Deramping
-    # subtracts +d phi(eta)/dt, so the burst band is centred near zero in
-    # the deramped frame, while the antenna is sampled near +K*eta.
-    b = rate(times)
+    # Deramping subtracts the centroid of the selected geometric passband.
+    hybrid_bandwidth = model.get('hybrid_bandwidth')
+    if hybrid_bandwidth is None:
+        b = rate(times)
+    else:
+        from oceansar.sar_l1.sar_processor import (
+            scansar_hybrid_deramp_frequency, scansar_hybrid_deramp_phase,
+        )
+        hybrid_geometry = (ranges, velocity, wavelength,
+                           model['start'], model['stop'], hybrid_bandwidth)
+        b = scansar_hybrid_deramp_frequency(times, *hybrid_geometry)
     low = -rate(model['stop']-times)-b
     high = -rate(model['start']-times)-b
     unaliased_support = high-low < model['fs']
@@ -247,9 +256,14 @@ def _spectral_nodes(model, times, ranges, lag, samples, shift=0.):
         dt = lag/(2*model['fs'])
         # Exact phase increment, avoiding an instantaneous-frequency
         # approximation for the restored chirp at finite estimator lag.
-        rplus, rminus = np.hypot(ranges, velocity*(times+dt)), np.hypot(ranges, velocity*(times-dt))
-        increment = 4*velocity**2*times*dt/(rplus+rminus)
-        frequency = u+(4*np.pi/wavelength*increment/(2*np.pi*lag/model['fs']))[:, None]
+        if hybrid_bandwidth is None:
+            rplus = np.hypot(ranges, velocity*(times+dt))
+            rminus = np.hypot(ranges, velocity*(times-dt))
+            increment = 4*np.pi/wavelength * 4*velocity**2*times*dt/(rplus+rminus)
+        else:
+            increment = (scansar_hybrid_deramp_phase(times+dt, *hybrid_geometry)
+                         - scansar_hybrid_deramp_phase(times-dt, *hybrid_geometry))
+        frequency = u+(increment/(2*np.pi*lag/model['fs']))[:, None]
     return doppler_response(frequency, power*multiplier, derivative*multiplier,
                             fs_az=model['fs'], lag=lag), usable
 
