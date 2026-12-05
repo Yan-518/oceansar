@@ -33,6 +33,7 @@ from oceansar.utils.plotting import finish_plot as finish_figure
 from oceansar import constants as const
 from oceansar.surfaces import OceanSurface
 from oceansar.surfaces.scene import SurfaceScene
+from oceansar.surfaces.diagnostics import plot_surface_height
 from oceansar.l2_processing_core import multilook_window, multilook_report
 
 
@@ -313,7 +314,6 @@ def insar_process(cfg_file, proc_output_file, ocean_file, output_file, *, plot_s
         i_all.append(this_i[az_min:az_max, rg_min:rg_max])
     i_all = np.array(i_all)
     # .reshape((ch_dim) + (az_max - az_min, rg_max - rg_min))
-    interfs = []
     cohs = []
     tind = 0
     coh_lut = np.zeros((proc_data.shape[0], proc_data.shape[0]), dtype=int) -1
@@ -325,10 +325,9 @@ def insar_process(cfg_file, proc_output_file, ocean_file, output_file, *, plot_s
                                                  np.conj(proc_data[chind1]),
                                                  rg_ml, axis=1, window=ml_win),
                                     az_ml, axis=0, window=ml_win)
-            interfs.append(t_interf[az_min:az_max, rg_min:rg_max])
             cohs.append(t_interf[az_min:az_max, rg_min:rg_max] /
                         np.sqrt(i_all[chind1] * i_all[chind2]))
-    # coh_lut = coh_lut.reshape((num_ch, npol, num_ch, npol))
+    del proc_data, this_i
     i_all = i_all.reshape(ch_dim + (roi_az_size, roi_rg_size))
     cohs = np.array(cohs)
     l1b_file = tpio.L1bFile(output_file, 'w', i_all.shape)
@@ -373,22 +372,12 @@ def insar_process(cfg_file, proc_output_file, ocean_file, output_file, *, plot_s
                     az0+(az_min-.5)*spacing[0], az0+(az_max-.5)*spacing[0]]
     print('Generating plots and estimating values...')
 
-    # SURFACE HEIGHT
     if plot_surface:
-        plt.figure()
-        height = surface.Dz if scene is None else scene.region(slice(None), 0., ('Dz',)).Dz
-        plt.imshow(height, cmap="ocean",
-                   extent=[0, rg_span, 0, az_span], origin='lower')
-        del height
-        plt.title('Surface Height')
-        plt.xlabel('Ground range [m]')
-        plt.ylabel('Azimuth [m]')
-        cbar = plt.colorbar()
-        cbar.ax.set_xlabel('[m]')
-
-        finish_figure(plt.gcf(), os.path.join(plot_path, 'plot_surface.' + plot_format),
-                      save=plot_save, show=plot_show, bbox_inches='tight')
-
+        figure = plot_surface_height(
+            surface, scene, image_extent, getattr(cfg.insar, 'plot_surface_domain', 'scene'))
+        if figure is not None:
+            finish_figure(figure, os.path.join(plot_path, 'plot_surface.' + plot_format),
+                          save=plot_save, show=plot_show, bbox_inches='tight')
 
     # PROCESSED AMPLITUDE
     if plot_proc_ampl:

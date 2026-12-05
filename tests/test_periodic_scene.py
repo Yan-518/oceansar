@@ -57,6 +57,15 @@ class PeriodicSceneTests(unittest.TestCase):
         self.assertEqual(period.n_evolutions, 1)
         scene.region(slice(0, 1), time+1, ('Dz',))
         self.assertEqual(period.n_evolutions, 2)
+        from oceansar.surfaces.diagnostics import surface_preview
+        height, extent = surface_preview(period, scene, 'Dz', (0., 4., -4., 4.), 'image', 3)
+        full_height, full_extent = surface_preview(period, scene, 'Dz', extent, 'scene', 5)
+        self.assertEqual(extent, (0., 4., -4., 4.))
+        self.assertEqual(full_extent, (0., 4., -11., 11.))
+        np.testing.assert_allclose(height, scene.region(slice(3, 8), 0., ('Dz',)).Dz[::2],
+                                   rtol=2e-7)
+        self.assertEqual(full_height.shape, (5, 2))
+
 
     def test_moving_raw_matches_one_region_and_preserves_saved_scene_geometry(self):
         example = Path(__file__).resolve().parents[1] / 'par/sim_example_rosel.cfg'
