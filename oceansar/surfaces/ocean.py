@@ -125,6 +125,7 @@ class OceanSurface(object):
         # Save surface properties
         self.Lx = Lx
         self.Ly = Ly
+        self.scene_azimuth_length = None
         self.dx = dx
         self.dy = dy
         self.wind_dir = wind_dir
@@ -326,6 +327,7 @@ class OceanSurface(object):
         # Load content
         self.Nx = int(state.get('Nx'))
         self.Ny = int(state.get('Ny'))
+        self.scene_azimuth_length = state.dataset.attrs.get('scene_azimuth_length_m')
         self.Lx = state.get('Lx')
         self.Ly = state.get('Ly')
         self.dx = state.get('dx')
@@ -407,13 +409,16 @@ class OceanSurface(object):
         self.__allocate()
         self.initialized = True
 
-    def save(self, state_file):
+    def save(self, state_file, *, scene_azimuth_length=None):
         """Save the initialized surface's Fourier realization and model parameters.
 
         Parameters
         ----------
         state_file : str or path-like
             Destination HDF5-backed OceanStateFile, overwritten if it exists.
+        scene_azimuth_length : float or None, optional
+            Full along-track extent if these coefficients represent a periodic
+            region. Omit for a standalone ocean state.
             Stores full native-complex wave_coefs with shape (Ny, Nx), 1D kx/ky
             axes in rad/m and scalar initialization metadata. Coefficient dtype
             is preserved; no Hermitian symmetry is assumed.
@@ -436,6 +441,8 @@ class OceanSurface(object):
 
         # Create file
         state = wsio.OceanStateFile(state_file, 'w', [self.Ny, self.Nx])
+        if scene_azimuth_length is not None:
+            state.dataset.attrs['scene_azimuth_length_m'] = float(scene_azimuth_length)
 
         # Save content
         state.set('workers', self.workers)
@@ -601,11 +608,16 @@ class OceanSurface(object):
 
     @t.setter
     def t(self, value):
+        self.evolve(value)
+
+    def evolve(self, value, *, include_monochromatic_swell=True):
+        """Evaluate the allocated fields, optionally leaving swell to a region provider."""
 
         if not self.initialized:
             raise Exception('Surface not initialized')
 
         self._t = np.float32(value)
+        add_swell = self.swell_enable and include_monochromatic_swell
 
         # Propagate
         np.exp(
@@ -625,7 +637,7 @@ class OceanSurface(object):
             out=self._wave_phased
         )
         self._wave_phased *= 0.5
-        if self.swell_enable:
+        if add_swell:
             swell_phased = (self.swell_exp*np.exp(-1j*self.swell_omega*self._t)).astype(np.complex64)
 
         # HORIZ. DISPL. & HEIGHT FIELD (Dx, Dy, Dz)
@@ -633,7 +645,7 @@ class OceanSurface(object):
             self.Dx[:] = self._ifft2_real(self._wave_phased, 1j*self.kxn, self._wave_phased_neg_conj) + self.current[0]*self._t
             self.Dy[:] = self._ifft2_real(self._wave_phased, 1j*self.kyn, self._wave_phased_neg_conj) + self.current[1]*self._t
             self.Dz[:] = self._ifft2_real(self._wave_phased)
-            if self.swell_enable:
+            if add_swell:
                 self.Dx += np.real(1j*self.swell_kx/self.swell_k*swell_phased).astype(np.float32)
                 self.Dy += np.real(1j*self.swell_ky/self.swell_k*swell_phased).astype(np.float32)
                 self.Dz += np.real(swell_phased).astype(np.float32)
@@ -643,7 +655,7 @@ class OceanSurface(object):
             if not self.choppy_enable:
                 self.Diffx[:] = self._ifft2_real(self._wave_phased, 1j*self.kx, self._wave_phased_neg_conj)
                 self.Diffy[:] = self._ifft2_real(self._wave_phased, 1j*self.ky, self._wave_phased_neg_conj)
-                if self.swell_enable:
+                if add_swell:
                     self.Diffx += np.real(1j*self.swell_kx*swell_phased)
                     self.Diffy += np.real(1j*self.swell_ky*swell_phased)
             else:
@@ -663,7 +675,7 @@ class OceanSurface(object):
                 )
                 self.Diffx[:] = aux_x/(1.+aux_xx)
                 self.Diffy[:] = aux_y/(1.+aux_yy)
-                if self.swell_enable:
+                if add_swell:
                     self.Diffx += np.real(1j*self.swell_kx*swell_phased)
                     self.Diffy += np.real(1j*self.swell_ky*swell_phased)
 
@@ -673,7 +685,7 @@ class OceanSurface(object):
                 self.Diffxx[:] = self._ifft2_real(self._wave_phased, self._neg_kx2)
                 self.Diffyy[:] = self._ifft2_real(self._wave_phased, self._neg_ky2)
                 self.Diffxy[:] = self._ifft2_real(self._wave_phased, self._neg_kxky, self._wave_phased_neg_conj)
-                if self.swell_enable:
+                if add_swell:
                     self.Diffxx += np.real(-self.swell_kx**2.*swell_phased)
                     self.Diffyy += np.real(-self.swell_ky**2.*swell_phased)
                     self.Diffxy += np.real(-self.swell_kx*self.swell_ky*swell_phased)
@@ -684,7 +696,7 @@ class OceanSurface(object):
                 self.Diffxx[:] = ((1.+aux_xx)*self._ifft2_real(self._wave_phased, self._neg_kx2) - aux_xxx*aux_x)/((1+aux_xx)**3.)
                 self.Diffyy[:] = ((1.+aux_yy)*self._ifft2_real(self._wave_phased, self._neg_ky2) - aux_yyy*aux_y)/((1+aux_yy)**3.)
                 self.Diffxy[:] = ((1.+aux_xx)*self._ifft2_real(self._wave_phased, self._neg_kxky, self._wave_phased_neg_conj) - aux_xxy*aux_x)/((1+aux_xx)**2.*(1+aux_yy))
-                if self.swell_enable:
+                if add_swell:
                     self.Diffxx += np.real(-self.swell_kx**2.*swell_phased)
                     self.Diffyy += np.real(-self.swell_ky**2.*swell_phased)
                     self.Diffxy += np.real(-self.swell_kx*self.swell_ky*swell_phased)
@@ -703,7 +715,7 @@ class OceanSurface(object):
             self.Vx[:] = self._ifft2_real(self._wave_diff_t_phased, 1j*self.kxn, self._wave_diff_t_phased_neg_conj) + self.current[0]
             self.Vy[:] = self._ifft2_real(self._wave_diff_t_phased, 1j*self.kyn, self._wave_diff_t_phased_neg_conj) + self.current[1]
             self.Vz[:] = self._ifft2_real(self._wave_diff_t_phased)
-            if self.swell_enable:
+            if add_swell:
                 swell_diff_t_phased = -1j*self.swell_omega*swell_phased
                 self.Vx += np.real(1j*self.swell_kx/self.swell_k*swell_diff_t_phased)
                 self.Vy += np.real(1j*self.swell_ky/self.swell_k*swell_diff_t_phased)
@@ -722,7 +734,7 @@ class OceanSurface(object):
             self.Ax[:] = self._ifft2_real(self._wave_diff2_t_phased, 1j*self.kx*self.kinv, self._wave_diff2_t_phased_neg_conj)
             self.Ay[:] = self._ifft2_real(self._wave_diff2_t_phased, 1j*self.ky*self.kinv, self._wave_diff2_t_phased_neg_conj)
             self.Az[:] = self._ifft2_real(self._wave_diff2_t_phased)
-            if self.swell_enable:
+            if add_swell:
                 swell_diff2_t_phased = -self.swell_omega**2.*swell_phased
                 self.Ax += np.real(1j*self.swell_kx/self.swell_k*swell_diff2_t_phased)
                 self.Ay += np.real(1j*self.swell_ky/self.swell_k*swell_diff2_t_phased)

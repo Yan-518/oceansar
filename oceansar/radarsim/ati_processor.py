@@ -22,15 +22,19 @@ import numpy as np
 # import scipy as sp
 import matplotlib.pyplot as plt
 
+from oceansar.memory import memory_limited
 from oceansar.utils import geometry as geosar
 from drama import utils
 from oceansar import ocs_io as tpio
+from oceansar.ocs_io import product_metadata as metadata
 from oceansar import constants as const
 from oceansar.surfaces import OceanSurface
+from oceansar.surfaces.scene import SurfaceScene
 from oceansar.l2_processing_core import multilook_window, multilook_report
 from oceansar.radarsim.ati_pairs import estimate_ati_pairs, uwphase
 
 
+@memory_limited
 def ati_process(cfg_file, insar_output_file, ocean_file, output_file, *,
                 result_file=None, plot_show=False, plot_bounds=None):
     """Estimate ATI Doppler and radial velocity for all non-redundant antenna pairs.
@@ -90,13 +94,6 @@ def ati_process(cfg_file, insar_output_file, ocean_file, output_file, *,
     cfg = tpio.ConfigFile(cfg_file)
 
     # SAR
-    pol = cfg.mode.pol
-    if pol == 'DP':
-        polt = ['hh', 'vv']
-    elif pol == 'hh':
-        polt = ['hh']
-    else:
-        polt = ['vv']
     # ATI
 
     ml_win = cfg.ati.ml_win
@@ -124,6 +121,7 @@ def ati_process(cfg_file, insar_output_file, ocean_file, output_file, *,
     # PROCESSED InSAR L1b DATA
     insar_data = tpio.L1bFile(insar_output_file, 'r')
     i_all = insar_data.get('ml_intensity')
+    polt = metadata.polarizations(insar_data.__file__, i_all.shape[1], cfg)
     cohs = insar_data.get('ml_coherence') * np.exp(1j * insar_data.get('ml_phase'))
     coh_lut = insar_data.get('coh_lut')
     sr0 = insar_data.get('sr0')
@@ -131,7 +129,10 @@ def ati_process(cfg_file, insar_output_file, ocean_file, output_file, *,
     b_ati = insar_data.get('b_ati')
     b_xti = insar_data.get('b_xti')
     f0 = insar_data.get('f0')
-    az_sampling = insar_data.get('az_sampling')
+    az_sampling = metadata.azimuth_sampling(insar_data.__file__)
+    acquisition_prf = (metadata.scalar(insar_data.__file__, 'prf', positive=True)
+                       if 'prf' in insar_data.__file__.variables else az_sampling)
+    operation_mode = metadata.acquisition_mode(insar_data.__file__, cfg)
     num_ch = insar_data.get('num_ch')
     rg_sampling = insar_data.get('rg_sampling')
     v_ground = insar_data.get('v_ground')
@@ -167,8 +168,14 @@ def ati_process(cfg_file, insar_output_file, ocean_file, output_file, *,
 
     # OCEAN SURFACE
     surface = OceanSurface()
-    surface.load(ocean_file, compute=['D', 'V'])
-    surface.t = 0.
+    surface.load(ocean_file, compute=['D', 'V'] if plot_surface else ['V'])
+    scene = (None if getattr(surface, 'scene_azimuth_length', None) is None
+             else SurfaceScene.from_saved_surface(surface))
+    if scene is None:
+        surface.t = 0.
+        velocity = surface
+    else:
+        velocity = scene.region(slice(None), 0., ('Vx', 'Vz'))
 
     # OUTPUT FILE
     output = open(output_file, 'w')
@@ -181,7 +188,7 @@ def ati_process(cfg_file, insar_output_file, ocean_file, output_file, *,
         plt.rc('text', usetex=True)
 
     # Create plots directory
-    plot_path = os.path.dirname(output_file) + os.sep + plot_path
+    plot_path = os.path.join(os.path.dirname(output_file), plot_path)
     if plot_save:
         if not os.path.exists(plot_path):
             os.makedirs(plot_path)
@@ -191,25 +198,21 @@ def ati_process(cfg_file, insar_output_file, ocean_file, output_file, *,
     az_grid_spacing = (v_ground/az_sampling)
     surface_counts, _ = multilook_window(
         (surface.dy, surface.dx), ml_win, resolution=effective_resolution,
-        image_shape=surface.Vx.shape)
+        image_shape=velocity.Vx.shape)
     surface_az_ml, surface_rg_ml = map(int, surface_counts)
 
     # SURFACE RADIAL VELOCITY
-    v_radial_surf = surface.Vx*np.sin(inc_angle) - surface.Vz*np.cos(inc_angle)
+    v_radial_surf = velocity.Vx*np.sin(inc_angle) - velocity.Vz*np.cos(inc_angle)
     v_radial_surf_ml = utils.smooth(utils.smooth(v_radial_surf, surface_rg_ml, axis=1, window=ml_win), surface_az_ml, axis=0, window=ml_win)
     v_radial_surf_mean = np.mean(v_radial_surf)
     v_radial_surf_std = np.std(v_radial_surf)
     v_radial_surf_ml_std = np.std(v_radial_surf_ml)
 
     # SURFACE HORIZONTAL VELOCITY
-    v_horizo_surf = surface.Vx
-    v_horizo_surf_ml = utils.smooth(utils.smooth(v_horizo_surf, surface_rg_ml, axis=1, window=ml_win), surface_az_ml, axis=0, window=ml_win)
-    v_horizo_surf_mean = np.mean(v_horizo_surf)
-    v_horizo_surf_std = np.std(v_horizo_surf)
-    v_horizo_surf_ml_std = np.std(v_horizo_surf_ml)
+    v_horizo_surf_mean, v_horizo_surf_std = np.mean(velocity.Vx), np.std(velocity.Vx)
+    del velocity
 
     # Expected mean azimuth shift
-    sr0 = geosar.inc_to_sr(inc_angle, alt)
     avg_az_shift = - v_radial_surf_mean / v_ground * sr0
     std_az_shift = v_radial_surf_std / v_ground * sr0
 
@@ -222,7 +225,7 @@ def ati_process(cfg_file, insar_output_file, ocean_file, output_file, *,
 
     # Get dimensions & calculate region of interest
     rg_span = surface.Lx
-    az_span = surface.Ly
+    az_span = surface.Ly if scene is None else scene.Ly
 
     # First dimension is number of channels, second is number of pols
     ch_dim = i_all.shape[0:2]
@@ -240,7 +243,7 @@ def ati_process(cfg_file, insar_output_file, ocean_file, output_file, *,
         raise ValueError('InSAR ROI has no full multilook windows; reduce resolution or enlarge the scene')
     interior = (slice(int(left[0]), int(stop[0])), slice(int(left[1]), int(stop[1])))
     if grid_origin is None:
-        grid_origin = (-surface.Ly / 2, 0.)
+        grid_origin = (-az_span / 2, 0.)
         origin_source = 'legacy assumed scene origin; regenerate InSAR for exact coordinates'
         print(origin_source)
     else:
@@ -261,6 +264,8 @@ def ati_process(cfg_file, insar_output_file, ocean_file, output_file, *,
         ati = estimate_ati_pairs(cohs, coh_lut, b_ati, float(v_orbit), float(f0),
                                  polt, azimuth, ground_range)
         ati.attrs.update(source_insar=os.path.abspath(insar_output_file),
+            acquisition_mode=operation_mode, az_sampling=float(az_sampling),
+            prf=float(acquisition_prf),
             phase_reference='InSAR phase as stored, including configured flattening',
             coordinate_origin_source=origin_source,
             window_samples=counts.tolist(), pixel_spacing_m=spacing.tolist(),
@@ -281,8 +286,10 @@ def ati_process(cfg_file, insar_output_file, ocean_file, output_file, *,
     # SURFACE HEIGHT
     if plot_surface:
         plt.figure()
-        plt.imshow(surface.Dz, cmap="ocean",
-                   extent=[0, surface.Lx, 0, surface.Ly], origin='lower')
+        height = surface.Dz if scene is None else scene.region(slice(None), 0., ('Dz',)).Dz
+        plt.imshow(height, cmap="ocean",
+                   extent=[0, rg_span, 0, az_span], origin='lower')
+        del height
         plt.title('Surface Height')
         plt.xlabel('Ground range [m]')
         plt.ylabel('Azimuth [m]')
