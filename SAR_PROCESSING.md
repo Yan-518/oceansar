@@ -69,6 +69,45 @@ reuse_ocean_file=False, plot_save=True, bistatic=False, dau=0)`.
 
 # Ocean initial conditions
 
+## Periodic azimuth regions
+
+To simulate a 50 km along-track by 10 km ground-range scene with a 10 km
+Fourier repeat, set the following in the run configuration.
+
+```ini
+[ocean]
+Lx=10000
+Ly=50000
+periodic_azimuth_length=10000
+```
+
+Set `srg.factorize=True`. Periodic regions use the production factorized raw
+generator with Bragg, Kodis and point targets. `periodic_azimuth_length=None`
+selects the ordinary full-scene ocean. The configured length determines the
+Fourier repeat and the regional memory budget. The realized period follows the
+surface grid spacing and FFT sample count. Each processing region covers whole
+factorization blocks and the final one can be shorter.
+
+The saved ocean state contains one set of Fourier coefficients and the full
+scene length. Reuse it with the same scene length and requested period. The raw
+header records the realized period, the maximum regional row count and the
+full acquisition geometry. Fourier waves repeat along azimuth. Monochromatic
+swell is evaluated at global coordinates, and Bragg draws are keyed by global
+row so the same swell phase and scatterers are seen when the work is regrouped.
+
+The raw generator keeps one region's coarse profiles and scattering caches at
+a time. It restores each block's range migration and phase before adding its
+contribution to the shared complex raw grid. The raw accumulator, range grid
+and antenna lookup table still depend on the acquisition and scene extent.
+The ``SAR raw echoes`` progress bar spans all regions and names the active
+pass. Its percentage measures work across the three passes, weighted by
+region size. Writing the raw file follows echo generation.
+Detailed ATI truth diagnostics can still allocate full-scene velocity arrays.
+A longer scattering scene contributes to the same ScanSAR burst, so change
+the acquisition schedule separately if more along-track images are needed.
+
+## Ocean state files
+
 New `ocean.nc` files use xarray with the `h5netcdf` backend. They contain native
 complex `wave_coefs`, one-dimensional `kx`/`ky` axes and scalar initialization
 metadata, including depth, RMS slopes and monochromatic swell phase. These are

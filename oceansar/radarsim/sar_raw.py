@@ -30,6 +30,7 @@ from oceansar.radarsim import range_profile as raw
 
 from oceansar.radarsim.point_targets import point_target_indices
 from oceansar.surfaces import OceanSurface
+from oceansar.surfaces.scene import periodic_azimuth_length
 from oceansar.swell_spec import dir_swell_spec as s_spec
 from oceansar.radarsim.factorize_raw import (
     aggregate_factorized_raw,
@@ -54,7 +55,8 @@ def sar_raw(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
         retain the unchunked backend until their chunked support is available.
         srg.factorize_blocks_per_chunk is a positive integer (default 16),
         controlling workspace grouping without changing physical blocks,
-        sampling, guard counts or interpolation.
+        sampling, guard counts or interpolation. ocean.periodic_azimuth_length
+        opts into a bounded Fourier period on the chunked backend.
     output_file : str or path-like
         Destination RawFile, replaced on a successful rerun as in the original
         interface. Samples are ideal and uncalibrated, with axes
@@ -65,8 +67,7 @@ def sar_raw(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
     reuse_ocean_file : bool, optional
         Reuse an initialized ocean state when possible.
     plot_save : bool, optional
-        Forward diagnostic plotting selection to the backend. The existing
-        backends still save some diagnostic images when this is False.
+        Forward diagnostic plotting selection to the backend.
     bistatic : bool, optional
         Enable bistatic GeoHistory geometry. Scattering/antenna models retain
         their existing quasi-monostatic approximations.
@@ -93,6 +94,9 @@ def sar_raw(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
     cfg = tpio.ConfigFile(cfg_file)
     chunked = (cfg.srg.factorize and
                (not cfg.srg.scat_spec_enable or cfg.srg.scat_spec_mode == 'kodis'))
+    if periodic_azimuth_length(getattr(cfg, 'ocean', None)) is not None and not chunked:
+        raise ValueError('Periodic ocean regions require srg.factorize=True and support Bragg, '
+                         'Kodis and point targets')
     if chunked:
         from oceansar.radarsim.sar_raw_factorized_chunked import sar_raw_factorized_chunked
         return sar_raw_factorized_chunked(
@@ -176,6 +180,8 @@ def sar_raw_standard(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
     ## CONFIGURATION FILE
     # Note: variables are 'copied' to reduce code verbosity
     cfg = resolve_acquisition(tpio.ConfigFile(cfg_file))
+    if periodic_azimuth_length(cfg.ocean) is not None:
+        raise ValueError('Use sar_raw with srg.factorize=True for periodic ocean regions')
     antennas = SarAntenna.from_config(cfg)
     b_ati, b_xti = channel_positions(cfg)
     has_cross_track_baseline = bool(np.any(b_xti != 0.0))
@@ -254,6 +260,8 @@ def sar_raw_standard(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
             surface.load(ocean_file, compute)
         except RuntimeError:
             pass
+        if getattr(surface, 'scene_azimuth_length', None) is not None:
+            raise ValueError('A periodic ocean state requires factorized periodic raw generation')
 
     if (not reuse_ocean_file) or (not surface.initialized):
         if hasattr(cfg.ocean, 'use_buoy_data'):

@@ -15,6 +15,7 @@ from scipy import linalg
 from scipy.integrate import trapezoid
 import numexpr as ne
 import datetime
+from contextlib import closing
 
 from tqdm import tqdm
 
@@ -35,6 +36,7 @@ from oceansar.radarsim import range_profile as raw
 
 from oceansar.radarsim.point_targets import point_target_indices
 from oceansar.surfaces import OceanSurface
+from oceansar.surfaces.scene import SurfaceScene, periodic_azimuth_length
 from oceansar.swell_spec import dir_swell_spec as s_spec
 from oceansar.radarsim.factorize_raw import (
     aggregate_factorized_raw,
@@ -95,10 +97,10 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
     Public sar_raw selects this implementation from srg.factorize. Initialization
     and writing originated in the unchunked backend at commit 2d6f7f4; propagate
     common fixes to both and preserve the independent equivalence checks.
-    Full ocean FFTs and Bragg RCS update/cache timing are retained. Only
-    pointwise spatial work and range projection are chunked. Large absolute
-    ranges remain float64 through origin subtraction and phase formation.
-    The Numba range-profile creator and reconstruction are unchanged.
+    By default the FFT surface and coarse profiles cover the whole scene.
+    ocean.periodic_azimuth_length bounds both to a Fourier period and enables
+    regional reconstruction into a common raw grid. Absolute ranges remain
+    float64 through origin subtraction and phase formation.
     sim.memory_limit_gib applies through the same monitored-worker decorator.
     """
     if (isinstance(blocks_per_chunk, (bool, np.bool_))
@@ -118,6 +120,9 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
     ## CONFIGURATION FILE
     # Note: variables are 'copied' to reduce code verbosity
     cfg = resolve_acquisition(tpio.ConfigFile(cfg_file))
+    period = periodic_azimuth_length(cfg.ocean)
+    if period is not None and factorization is not None:
+        raise ValueError('Periodic ocean regions use the production factorization strategy')
     if not cfg.srg.factorize:
         raise ValueError('Chunked generator requires srg.factorize=True')
     if cfg.srg.scat_spec_enable and cfg.srg.scat_spec_mode != 'kodis':
@@ -189,9 +194,18 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
 
     if use_hmtf:
         compute.append('hMTF')
+    field_names = ['Dx', 'Dy', 'Dz', 'Diffx', 'Diffy']
+    if scat_spec_enable:
+        field_names.extend(('Diffxx', 'Diffyy', 'Diffxy'))
 
     # Try to reuse initialized surface
-    if reuse_ocean_file:
+    if reuse_ocean_file and os.path.exists(ocean_file):
+        with closing(tpio.OceanStateFile(ocean_file, 'r')) as state:
+            saved_extent = state.dataset.attrs.get('scene_azimuth_length_m')
+            if ((period is None) != (saved_extent is None)
+                    or (period is not None and (not np.isclose(cfg.ocean.Ly, saved_extent)
+                                                or not np.isclose(period, state.get('Ly'))))):
+                raise ValueError('Ocean state does not match the requested scene and Fourier period')
         try:
             surface.load(ocean_file, compute)
         except RuntimeError:
@@ -228,7 +242,7 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
             dirspectrum_func = None
             wind_dir = np.deg2rad(cfg.ocean.wind_dir)
 
-        surface.init(cfg.ocean.Lx, cfg.ocean.Ly, cfg.ocean.dx,
+        surface.init(cfg.ocean.Lx, cfg.ocean.Ly if period is None else period, cfg.ocean.dx,
                      cfg.ocean.dy, cfg.ocean.cutoff_wl,
                      cfg.ocean.spec_model, cfg.ocean.spread_model,
                      wind_dir,
@@ -251,7 +265,7 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
                      workers=cfg.sim.nworkers,
                      rng=surface_rng)
 
-        surface.save(ocean_file)
+        surface.save(ocean_file, scene_azimuth_length=cfg.ocean.Ly if period is not None else None)
 
         # Now we plot the directional spectrum
         # self.wave_dirspec[good_k] = dirspectrum_func(self.kx[good_k], self.ky[good_k])
@@ -278,12 +292,13 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
         # Create plots directory
         plot_path = os.path.dirname(output_file) + os.sep + 'raw_plots'
         if plot_save:
-            if not os.path.exists(plot_path):
-                os.makedirs(plot_path)
-
-        plt.savefig(os.path.join(plot_path, 'input_dirspectrum.png'))
+            os.makedirs(plot_path, exist_ok=True)
+            plt.savefig(os.path.join(plot_path, 'input_dirspectrum.png'))
 
         plt.close()
+
+    ocean_scene = SurfaceScene(surface, azimuth_length=cfg.ocean.Ly if period is not None else None)
+    geometry_surface = ocean_scene if period is not None else surface
 
     # CALCULATE PARAMETERS
 
@@ -335,7 +350,9 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
     else:
         provisional_v_ground = v_ground
     simpar['v_ground'] = provisional_v_ground
-    provisional_t_span = nominal_raw_time_span(cfg, simpar, surface)
+    provisional_t_span = nominal_raw_time_span(cfg, simpar, geometry_surface)
+    if period is not None:
+        provisional_t_span += ocean_scene.Ly / provisional_v_ground
     ghist = GeoHistory(
         cfg,
         #tilt=txcnf.tilt,
@@ -378,37 +395,23 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
         v_ground = provisional_v_ground
     simpar['v_ground'] = v_ground
     parameter_builder = factorize_raw_params if factorization is None else factorization.parameters
-    simpar = parameter_builder(cfg, simpar, surface, info)
+    simpar = parameter_builder(cfg, simpar, geometry_surface, info)
     # Get range of azimut angles to intialize Bragg model..
     # TODO
     # angular range
-    az_span = (simpar["t_span"] * v_ground + surface.Ly) /gr0
+    az_span = (simpar["t_span"] * v_ground + ocean_scene.Ly) /gr0
 
     # Number of RG samples
-    max_sr = np.max(sr) + wh_tol + (np.max(surface.y) + (simpar["t_span"]/2.)*v_ground)**2./(2.*sr0)
+    max_sr = np.max(sr) + wh_tol + (np.max(ocean_scene.y) + (simpar["t_span"]/2.)*v_ground)**2./(2.*sr0)
     min_sr = np.min(sr) - wh_tol
     rg_samp_orig = int(np.ceil(((max_sr - min_sr)/sr_res)*over_fs))
     rg_samp = int(drtls.optimize_fftsize(rg_samp_orig))
 
-    # Other initializations
-    proc_raw_vv = None # Just to avoid errors in the code, these will be initialized later
-    proc_raw_hh = None
-    # These are already complex residual fields, not large slant ranges.
-    # Store the retained block/time cube in complex64; double precision is
-    # required for range/phase geometry, not for its field mantissas. Keep
-    # the much smaller row accumulator in complex128 so this storage
-    # change does not also change scatterer summation precision/order.
-    if do_hh:
-        proc_raw_hh = np.zeros([num_ch, simpar["az_steps"], simpar["nblocks"], rg_samp], dtype=np.complex64)
-    if do_vv:
-        proc_raw_vv = np.zeros([num_ch, simpar["az_steps"], simpar["nblocks"],rg_samp], dtype=np.complex64)
-    sr_surface_fct = np.zeros([simpar["az_steps"], simpar['nblocks']])
-    sr_surface_fct_full = np.zeros([simpar["az_steps"]*simpar["n_pulses_b"], simpar['nblocks']])
-    # sr_surface_fct[::int(surface.Ny/simpar['nblocks'])]
+    full_az_steps = simpar['az_steps'] * simpar['n_pulses_b']
     NRCS_avg_vv = np.zeros(simpar["az_steps"], dtype=float)
     NRCS_avg_hh = np.zeros(simpar["az_steps"], dtype=float)
     sr_pt_history = np.zeros(simpar["az_steps"], dtype=float)
-    pt_x, pt_y = point_target_indices(cfg, surface.x, surface.y)
+    pt_x, pt_y = point_target_indices(cfg, ocean_scene.x, ocean_scene.y)
     sr_pt_x, sr_pt_y = pt_x[1], pt_y[1]
     point_targets = tuple((target_y, target_x)
                           for target_y in pt_y for target_x in pt_x)
@@ -422,12 +425,16 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
     if scat_bragg_enable:
         tau_c = closure.grid_coherence(cfg.ocean.wind_U,surface.dx, f0)
         info.msg("Surface grid coherence time: %f s" % (tau_c))
-        rndscat_p = closure.randomscat_ts(
-            tau_c, (surface.Ny, surface.Nx), 1/simpar["t_step"],
+        scatterer_shape = (ocean_scene.Ny, ocean_scene.Nx) if period is None else (0,)
+        shared_scatterers_p = closure.randomscat_ts(
+            tau_c, scatterer_shape, 1/simpar["t_step"],
             rng=bragg_positive_rng)
-        rndscat_m = closure.randomscat_ts(
-            tau_c, (surface.Ny, surface.Nx), 1/simpar["t_step"],
+        shared_scatterers_m = closure.randomscat_ts(
+            tau_c, scatterer_shape, 1/simpar["t_step"],
             rng=bragg_negative_rng)
+        if period is not None:
+            bragg_row_seed_p = int(bragg_positive_rng.integers(2**63))
+            bragg_row_seed_m = int(bragg_negative_rng.integers(2**63))
         # NOTE: This ignores slope, may be changed
         k_b = 2.*k0*sin_inc
         c_b = sin_inc*np.sqrt(const.g/k_b + 0.072e-3*k_b)
@@ -457,59 +464,49 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
         else:
             raise NotImplementedError('RCS model %s for Bragg scattering not implemented' % scat_bragg_model)
 
-    surface_area = surface.dx * surface.dy * surface.Nx * surface.Ny
-    # Reference block wise range history in case we factorize this
-    info.msg("Initialize reference range history",1)
-    block_centres = np.arange(simpar['block_Ny']//2, surface.Ny, simpar['block_Ny'])
-    for az_step in tqdm(range(simpar["az_steps"]*simpar["n_pulses_b"])):
-        t_now = az_step * simpar["t_step"]/simpar["n_pulses_b"]
-        az_now = simpar["az0"] + t_now * simpar["v_ground"]
-        az = (surface.y - az_now).reshape((surface.Ny, 1))
-        t_az = -az / simpar["v_ground"]
-        sr_surface_fct_ = np.flip(ghist.sr_spl(la[0], np.flip(t_az.flatten()))).flatten() - simpar['sr0']
-        sr_surface_fct_ = sr_surface_fct_[block_centres]
-        block_sin_az = np.flip(ghist.t2u_spl(la[la.size//2],
-            np.flip(t_az[block_centres, 0])), axis=1).flatten()
-        sr_surface_fct_ = sr_surface_fct_ + factorization_current_range(
-            cfg, simpar, surface, t_now, sin_inc[0, 0], block_sin_az)
-        sr_surface_fct_full[az_step] = sr_surface_fct_
-    fig, axs = plt.subplots(1,2, figsize=(12,6))
-    im = axs[0].imshow(sr_surface_fct_full, aspect='auto')
-    plt.colorbar(im, ax=axs[0])
-    axs[0].set_title('Reference range history for factorization')
-    im = axs[1].imshow(sr_surface_fct_full-(sr_surface_fct_full[:,0])[:,np.newaxis], aspect='auto')
-    plt.colorbar(im, ax=axs[1])
-    axs[1].set_title('Residual reference range history for factorization')
+    surface_area = ocean_scene.dx * ocean_scene.dy * ocean_scene.Nx * ocean_scene.Ny
+    block_rows = simpar['block_Ny']
+    nrcs = {name: avg for name, avg, enabled in (('hh', NRCS_avg_hh, do_hh),
+                                               ('vv', NRCS_avg_vv, do_vv)) if enabled}
 
-    def compute_profiles():
-        """Fill retained coarse profiles using complete factorization blocks.
+    def reference_history(region, track_steps=iter):
+        """Keep full-rate range references only for this region's blocks."""
+        centres = ocean_scene.y[region.start + block_rows//2:region.stop:block_rows]
+        history = np.empty((full_az_steps, centres.size))
+        for step in track_steps(range(full_az_steps)):
+            t_now = step * simpar['t_step'] / simpar['n_pulses_b']
+            az_now = simpar['az0'] + t_now * v_ground
+            t_az = -(centres - az_now) / v_ground
+            offsets = ghist.sr_spl(la[0], t_az[::-1]).ravel()[::-1] - sr0
+            sin_az = ghist.t2u_spl(la[la.size//2], t_az[::-1]).ravel()[::-1]
+            history[step] = offsets + factorization_current_range(
+                cfg, simpar, geometry_surface, t_now, sin_inc[0, 0], sin_az)
+        return history
 
-        Ocean FFT fields and RCS power caches remain global in space. Each
-        work group uses views into those fields and the existing packed random
-        scatterer indices; no RNG is created inside the chunk loop. Local
-        temporaries are released on return, before full-PRF reconstruction.
-        """
-        profiles = {'hh': proc_raw_hh, 'vv': proc_raw_vv}
-        profiles = {name: field for name, field in profiles.items() if field is not None}
-        nrcs = {'hh': NRCS_avg_hh, 'vv': NRCS_avg_vv}
-        # A single REAL power map preserves the reference's full-grid NumPy
-        # reduction order for bitwise NRCS statistics. Complex specular fields
-        # stay chunk-local and are calculated only once for both polarizations.
-        specular_power = np.empty((surface.Ny, surface.Nx)) if scat_spec_enable else None
+    def compute_profiles(region, track_steps=None):
+        """Build coarse profiles and scattering caches for one global row region."""
+        ny = region.stop - region.start
+        nblocks = ny // block_rows
+        y = ocean_scene.y[region]
+        profiles = {name: np.zeros((num_ch, simpar['az_steps'], nblocks, rg_samp),
+                                   dtype=np.complex64) for name in nrcs}
+        coarse_reference = np.empty((simpar['az_steps'], nblocks))
+        specular_power = np.empty((ny, surface.Nx)) if scat_spec_enable else None
         rcs_cache = {}
         last_rcs_time = -1.
-        block_rows = simpar['block_Ny']
-        info.msg('Computing profiles with %d factorization blocks per chunk' % blocks_per_chunk)
-        for az_step in tqdm(range(simpar['az_steps'])):
+        if scat_bragg_enable:
+            rndscat_p = (shared_scatterers_p if period is None else
+                         shared_scatterers_p.for_rows(region, surface.Nx, bragg_row_seed_p))
+            rndscat_m = (shared_scatterers_m if period is None else
+                         shared_scatterers_m.for_rows(region, surface.Nx, bragg_row_seed_m))
+        if track_steps is None:
+            info.msg('Computing profiles for rows %d:%d' % (region.start, region.stop))
+            track_steps = tqdm
+        for az_step in track_steps(range(simpar['az_steps'])):
             t_now = az_step * simpar['t_step']
-            az_now = simpar['az0'] + t_now * simpar['v_ground']
-            if az_step == 0 or not cfg.ocean.frozen_ocean:
-                scene_time = factorization_scene_time(cfg, simpar, t_now)
-                # The global Fourier surface is evolved ONCE per coarse time,
-                # never once per spatial chunk. Independent tile FFTs would
-                # produce a different ocean and duplicate substantial work.
-                surface.t = scene_time
-            az = (surface.y - az_now).reshape((surface.Ny, 1))
+            az_now = simpar['az0'] + t_now * v_ground
+            scene_time = factorization_scene_time(cfg, simpar, t_now)
+            az = (y - az_now).reshape((ny, 1))
             t_az = -az / simpar['v_ground']
             sin_az_all = np.flip(
                 ghist.t2u_spl(la[la.size // 2], np.flip(t_az.flatten())), axis=1).T
@@ -519,42 +516,38 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
                 last_rcs_time < 0 or (not cfg.ocean.frozen_ocean
                                      and (t_now - last_rcs_time) > ocean_dt))
             if update_rcs:
-                # Preserve the reference's cache cadence, including frozen
-                # snapshots and coarse intervals shorter than ocean.dt. Fill
-                # the cache by row groups so LUT indices/interpolation results
-                # never need another full-scene working array.
-                if use_hmtf:
-                    surface.hMTF[np.where(surface.hMTF < -1)] = -1
-                for first in range(0, simpar['nblocks'], blocks_per_chunk):
-                    stop = min(first + blocks_per_chunk, simpar['nblocks'])
+                # The surface provider evaluates the Fourier period once per
+                # scene time. Cache RCS on the physical rows of this region.
+                rcs_fields = ('Diffx', 'Diffy', 'hMTF') if use_hmtf else ('Diffx', 'Diffy')
+                for first in range(0, nblocks, blocks_per_chunk):
+                    stop = min(first + blocks_per_chunk, nblocks)
                     rows = slice(first * block_rows, stop * block_rows)
-                    powers = rcs_bragg.rcs(az_proj_angle[rows],
-                                           surface.Diffx[rows], surface.Diffy[rows])
+                    ocean = ocean_scene.region(
+                        slice(region.start + rows.start, region.start + rows.stop),
+                        scene_time, rcs_fields)
+                    powers = rcs_bragg.rcs(az_proj_angle[rows], ocean.Diffx, ocean.Diffy)
                     powers = dict(zip(('hh', 'vv'), powers)) if pol == 'DP' else {next(iter(profiles)): powers}
                     for name, power in powers.items():
                         if use_hmtf:
-                            power[0] *= (1 + surface.hMTF[rows])
-                            power[1] *= (1 + surface.hMTF[rows])
+                            power[0] *= 1 + np.maximum(ocean.hMTF, -1.)
                         if name not in rcs_cache:
-                            # LUT advanced indexing interleaves the two Bragg
-                            # directions; the direct model has a different axis
-                            # order. Preserve either layout so np.sum retains
-                            # the reference's reduction order and NRCS bits.
-                            shape = (2, surface.Ny, surface.Nx)
+                            # Preserve the reference reduction order for the LUT
+                            # and direct models, which have different layouts.
+                            shape = (2, ny, surface.Nx)
                             order = np.argsort(power.strides)[::-1]
                             storage = np.empty(tuple(shape[i] for i in order), dtype=power.dtype)
                             rcs_cache[name] = storage.transpose(np.argsort(order))
                         rcs_cache[name][:, rows, :] = power
                 last_rcs_time = t_now
-            # Keep the same full-cache reduction and memory layout so grouping
-            # work does not also change floating-point NRCS reduction order.
             bragg_nrcs = ({name: np.sum(rcs_cache[name]) / surface_area for name in profiles}
                           if scat_bragg_enable else {})
 
-            for first in range(0, simpar['nblocks'], blocks_per_chunk):
-                stop = min(first + blocks_per_chunk, simpar['nblocks'])
+            for first in range(0, nblocks, blocks_per_chunk):
+                stop = min(first + blocks_per_chunk, nblocks)
                 row_start, row_stop = first * block_rows, stop * block_rows
                 rows = slice(row_start, row_stop)
+                global_rows = slice(region.start + row_start, region.start + row_stop)
+                ocean = ocean_scene.region(global_rows, scene_time, field_names)
                 nrows = row_stop - row_start
                 sin_az = sin_az_all[rows]
                 # Absolute satellite ranges remain float64 until the global
@@ -562,28 +555,28 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
                 sr_history = np.flip(
                     ghist.sr_spl(la, np.flip(t_az[rows].flatten())), axis=1).T
                 sr_history -= simpar['sr0']
-                sr_surface = (sr_history - cos_inc * surface.Dz[rows]
-                              + surface.Dx[rows] * sin_inc + surface.Dy[rows] * sin_az)
+                sr_surface = (sr_history - cos_inc * ocean.Dz
+                              + ocean.Dx * sin_inc + ocean.Dy * sin_az)
                 local_centres = np.arange(block_rows // 2, nrows, block_rows)
                 reference = sr_history[local_centres, 0] + factorization_current_range(
-                    cfg, simpar, surface, t_now, sin_inc[0, 0], sin_az[local_centres, 0])
-                sr_surface_fct[az_step, first:stop] = reference
+                    cfg, simpar, geometry_surface, t_now, sin_inc[0, 0], sin_az[local_centres, 0])
+                coarse_reference[az_step, first:stop] = reference
                 sr_surface = (sr_surface.reshape(stop-first, block_rows, surface.Nx)
                               - reference[:, None, None]).reshape(nrows, surface.Nx)
                 fields = {name: np.zeros((nrows, surface.Nx), dtype=complex) for name in profiles}
-                if row_start <= sr_pt_y < row_stop:
-                    sr_pt_history[az_step] = (sr_history[sr_pt_y-row_start, sr_pt_x]
-                                              - reference[sr_pt_block-first])
+                if global_rows.start <= sr_pt_y < global_rows.stop:
+                    sr_pt_history[az_step] = (sr_history[sr_pt_y-global_rows.start, sr_pt_x]
+                                              - reference[sr_pt_block-global_rows.start//block_rows])
                     if point_targets_follow_current:
                         sr_pt_history[az_step] += t_now * (
                             surface.current[0] * sin_inc[0, sr_pt_x]
-                            + surface.current[1] * sin_az[sr_pt_y-row_start, 0])
+                            + surface.current[1] * sin_az[sr_pt_y-global_rows.start, 0])
                 if add_point_target:
                     for target_y, target_x in point_targets:
-                        if row_start <= target_y < row_stop:
-                            local_y = target_y - row_start
+                        if global_rows.start <= target_y < global_rows.stop:
+                            local_y = target_y - global_rows.start
                             target_block = target_y // block_rows
-                            sr_target = sr_history[local_y, target_x] - reference[target_block-first]
+                            sr_target = sr_history[local_y, target_x] - reference[target_block-global_rows.start//block_rows]
                             if point_targets_follow_current:
                                 sr_target += t_now * (
                                     surface.current[0] * sin_inc[0, target_x]
@@ -594,9 +587,9 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
                             sr_surface[local_y, target_x] = sr_target
                 if scat_spec_enable:
                     Esn_sp = rcs.specular_field(
-                        rcs_spec, az_proj_angle[rows], sr_surface, inc, surface.Dz[rows],
-                        surface.Diffx[rows], surface.Diffy[rows], surface.Diffxx[rows],
-                        surface.Diffyy[rows], surface.Diffxy[rows])
+                        rcs_spec, az_proj_angle[rows], sr_surface, inc, ocean.Dz,
+                        ocean.Diffx, ocean.Diffy, ocean.Diffxx,
+                        ocean.Diffyy, ocean.Diffxy)
                     specular_power[rows] = np.abs(Esn_sp)**2
                     for scene in fields.values():
                         scene += Esn_sp
@@ -618,7 +611,7 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
                         RCS_power = rcs_cache[name][:, rows, :]
                         scene += ne.evaluate('sum(sqrt(RCS_power) * exp(1j*phase_bragg) * bragg_scats, axis=0)')
 
-                wave_dinc = ((surface.Dz[rows] * sin_inc + surface.Dx[rows] * sin_inc) / simpar['sr0']
+                wave_dinc = ((ocean.Dz * sin_inc + ocean.Dx * sin_inc) / simpar['sr0']
                              if has_cross_track_baseline else None)
                 tot_dinc = ((inc - inc_angle) + wave_dinc if has_cross_track_baseline else None)
                 beam_pattern = antennas.field(sin_az)
@@ -659,32 +652,60 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
             for name, value in bragg_nrcs.items():
                 nrcs[name][az_step] += value
 
-    compute_profiles()
-    # PROCESS REDUCED RAW DATA & SAVE (ROOT)
-    # Now we need to upsample, and restore the full RCM and phase
-    # sr_surface_fct
-    # proc_raw_vv
-    # proc_raw_hh
-    aggregate = aggregate_factorized_raw if factorization is None else factorization.aggregate
-    proc_raw_hh, proc_raw_vv = aggregate(proc_raw_hh,
-                                                        proc_raw_vv,
-                                                        sr_surface_fct, sr_surface_fct_full,
-                                                        simpar, surface, cfg, info, workers=cfg.sim.nworkers)
+        return profiles.get('hh'), profiles.get('vv'), coarse_reference
+
+    if period is None:
+        region = slice(0, ocean_scene.Ny)
+        full_reference = reference_history(region)
+        sr_pt_reference = full_reference[:, sr_pt_block].copy()
+        proc_raw_hh, proc_raw_vv, coarse_reference = compute_profiles(region)
+        aggregate = aggregate_factorized_raw if factorization is None else factorization.aggregate
+        proc_raw_hh, proc_raw_vv = aggregate(
+            proc_raw_hh, proc_raw_vv, coarse_reference, full_reference,
+            simpar, surface, cfg, info, workers=cfg.sim.nworkers)
+        del full_reference, coarse_reference
+    else:
+        raw_shape = (num_ch, simpar['output_az_steps'], rg_samp)
+        output = tuple(np.zeros(raw_shape, dtype=np.complex64) if enabled else None
+                       for enabled in (do_hh, do_vv))
+        regions = tuple(ocean_scene.factorization_regions(block_rows))
+        # Count three passes over the global rows. This measures work completed,
+        # with no time-based ETA because the passes have different costs.
+        with tqdm(total=3*ocean_scene.Ny, desc='SAR raw echoes', dynamic_ncols=True,
+                  bar_format='{desc}: {percentage:5.1f}%|{bar}| [{elapsed}{postfix}]') as progress:
+            for index, region in enumerate(regions, 1):
+                region_rows = region.stop - region.start
+
+                def track(steps, phase, label):
+                    progress.set_postfix_str(f'region {index}/{len(regions)} · {label}')
+                    for count, step in enumerate(steps, 1):
+                        yield step
+                        completed = 3*region.start + (phase + count/len(steps))*region_rows
+                        progress.update(completed - progress.n)
+
+                full_reference = reference_history(
+                    region, lambda steps: track(steps, 0, 'range references'))
+                if region.start <= sr_pt_y < region.stop:
+                    sr_pt_reference = full_reference[:, sr_pt_block - region.start//block_rows].copy()
+                hh, vv, coarse_reference = compute_profiles(
+                    region, lambda steps: track(steps, 1, 'coarse profiles'))
+                regional_params = dict(simpar, nblocks=region_rows//block_rows)
+                aggregate_factorized_raw(
+                    hh, vv, coarse_reference, full_reference, regional_params,
+                    geometry_surface, cfg, info, workers=cfg.sim.nworkers, out=output,
+                    track_blocks=lambda steps: track(steps, 2, 'reconstruct and add'))
+                del hh, vv, coarse_reference, full_reference
+        proc_raw_hh, proc_raw_vv = output
     sr_pt_history = drtls.quadresample(
         sr_pt_history,
         np.arange(simpar["az_steps"]*simpar["n_pulses_b"])/simpar["n_pulses_b"],
         extrapolate=True)
-    sr_pt_history = sr_pt_history + sr_surface_fct_full[:, sr_pt_block]
+    sr_pt_history = sr_pt_history + sr_pt_reference
     crop_start = simpar["az_crop_start"]
     crop_stop = crop_start + simpar["output_az_steps"]
     sr_pt_history = sr_pt_history[crop_start:crop_stop]
     info.msg('Processing and saving results...')
 
-    # Filter and decimate
-    #range_filter = np.ones_like(total_raw)
-    #range_filter[:, :, rg_samp/(2*2*cfg.mode.over_fs):-rg_samp/(2*2*cfg.mode.over_fs)] = 0
-
-    #total_raw = np.fft.ifft(range_filter*np.fft.fft(total_raw))
     if do_hh:
         proc_raw_hh = proc_raw_hh[:, :, :rg_samp_orig]
     if do_vv:
@@ -705,26 +726,10 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
         raise ValueError("Antenna has no finite illuminated calibration area")
     cal_factor = 1./np.sqrt(illuminated_area)
 
-    # Save RAW data (and other properties, used by 3rd party software)
-    if do_hh and do_vv:
-        rshp = (1,) + proc_raw_hh.shape
-        total_raw = np.concatenate((proc_raw_hh.reshape(rshp),
-                                    proc_raw_vv.reshape(rshp)))
-        rshp = (1,) + NRCS_avg_hh.shape
-        NRCS_avg = np.concatenate((NRCS_avg_hh.reshape(rshp),
-                                   NRCS_avg_vv.reshape(rshp)))
-    elif do_hh:
-        rshp = (1,) + proc_raw_hh.shape
-        total_raw = proc_raw_hh.reshape(rshp)
-        rshp = (1,) + NRCS_avg_hh.shape
-        NRCS_avg = NRCS_avg_hh.reshape(rshp)
-    else:
-        rshp = (1,) + proc_raw_vv.shape
-        total_raw = proc_raw_vv.reshape(rshp)
-        rshp = (1,) + NRCS_avg_vv.shape
-        NRCS_avg = NRCS_avg_vv.reshape(rshp)
-
-    full_az_steps = simpar["az_steps"] * simpar["n_pulses_b"]
+    # Keep one accumulator per polarization through writing, including DP.
+    raw_fields = [field for field in (proc_raw_hh, proc_raw_vv) if field is not None]
+    raw_shape = (len(raw_fields),) + raw_fields[0].shape
+    NRCS_avg = np.stack(tuple(nrcs.values()))
     NRCS_avg = drtls.linresample(
         NRCS_avg,
         np.arange(full_az_steps) / simpar["n_pulses_b"],
@@ -734,34 +739,26 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
     crop_stop = crop_start + simpar["output_az_steps"]
     NRCS_avg = NRCS_avg[:, crop_start:crop_stop]
 
-    if do_vv:
-        plt.figure()
-        plt.imshow(np.abs(proc_raw_vv[0]),
-                   origin='lower',
-                   cmap='inferno_r')
+    if do_vv and plot_save:
+        figure, axes = plt.subplots()
+        axes.imshow(np.abs(proc_raw_vv[0]), origin='lower', cmap='inferno_r')
+        plot_path = os.path.join(os.path.dirname(output_file), 'raw_plots')
+        os.makedirs(plot_path, exist_ok=True)
+        figure.savefig(os.path.join(plot_path, 'raw_vv.png'))
+        plt.close(figure)
 
-        #plt.grid(True)
-        #pltax = plt.gca()
-        #pltax.set_xlim((-0.1, 0.1))
-        #pltax.set_ylim((-0.1, 0.1))
-        #plt.xlabel('$k_x$ [rad/m]')
-        #plt.ylabel('$k_y$ [rad/m]')
-        #plt.colorbar()
-        #plt.show()
-        # Create plots directory
-        plot_path = os.path.dirname(output_file) + os.sep + 'raw_plots'
-        if plot_save:
-            if not os.path.exists(plot_path):
-                os.makedirs(plot_path)
-        plt.savefig(os.path.join(plot_path, "raw_vv.png"))
-        plt.close()
-
-    raw_file = tpio.RawFile(output_file, 'w', total_raw.shape)
+    raw_file = tpio.RawFile(output_file, 'w', raw_shape)
     antennas.save(raw_file.__file__)
     raw_file.__file__.point_targets_follow_current = int(point_targets_follow_current)
     raw_file.__file__.point_target_current_vector_m_s = np.asarray(surface.current, dtype=float)
     raw_file.__file__.point_target_elapsed_start_s = float(simpar['az_crop_start']/prf)
-    raw_file.__file__.raw_generator_variant = 'factorized-azimuth-chunks-v1'
+    raw_file.__file__.raw_generator_variant = ('factorized-azimuth-chunks-v1' if period is None
+                                               else 'factorized-periodic-scene-v1')
+    if period is not None:
+        raw_file.__file__.scene_azimuth_period_m = float(ocean_scene.dy * ocean_scene.period_rows)
+        raw_file.__file__.scene_azimuth_period_rows = ocean_scene.period_rows
+        raw_file.__file__.scene_azimuth_region_max_rows = (
+            ocean_scene.period_rows // block_rows * block_rows)
     raw_file.__file__.factorization_blocks_per_chunk = int(blocks_per_chunk)
     raw_file.__file__.raw_data_state = 'ideal'
     raw_file.__file__.calibration_applied = 0
@@ -791,19 +788,25 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
     raw_file.set('ant_L', ant_l_tx)
     metadata.write_sampling(raw_file.__file__, prf, prf)
     labels = ['hh', 'vv'] if str(pol).lower() == 'dp' else [str(pol).lower()]
-    metadata.write_geometry(raw_file.__file__, cfg, labels, surface=surface)
+    metadata.write_geometry(raw_file.__file__, cfg, labels, surface=geometry_surface)
     raw_file.set('v_ground', v_ground)
     raw_file.set('az0', simpar['output_az0'])
     raw_file.set('orbit_alt', alt)
     raw_file.set('sr0', sr_near)
     raw_file.set('rg_sampling', rg_bw*over_fs)
     raw_file.set('rg_bw', rg_bw)
-    if sr_pt_history.shape[0] != total_raw.shape[2]:
+    if sr_pt_history.shape[0] != raw_shape[2]:
         raise ValueError('sr_pt azimuth samples do not match raw az_dim')
     raw_file.set('sr_pt', sr_pt_history)
-    raw_file.set('raw_data*', total_raw)
+    real = raw_file.__file__['raw_data_r']
+    imag = raw_file.__file__['raw_data_i']
+    for pol_index, field in enumerate(raw_fields):
+        for first in range(0, raw_shape[2], 128):
+            rows = slice(first, first + 128)
+            real[pol_index, :, rows, :] = field[:, rows, :].real
+            imag[pol_index, :, rows, :] = field[:, rows, :].imag
     info.msg(NRCS_avg.shape)
-    info.msg(total_raw.shape)
+    info.msg(raw_shape)
     raw_file.set('NRCS_avg', NRCS_avg)
     raw_file.set('b_ati', b_ati)
     raw_file.set('b_xti', b_xti)

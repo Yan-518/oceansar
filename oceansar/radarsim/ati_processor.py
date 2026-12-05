@@ -29,6 +29,7 @@ from oceansar import ocs_io as tpio
 from oceansar.ocs_io import product_metadata as metadata
 from oceansar import constants as const
 from oceansar.surfaces import OceanSurface
+from oceansar.surfaces.scene import SurfaceScene
 from oceansar.l2_processing_core import multilook_window, multilook_report
 from oceansar.radarsim.ati_pairs import estimate_ati_pairs, uwphase
 
@@ -167,8 +168,14 @@ def ati_process(cfg_file, insar_output_file, ocean_file, output_file, *,
 
     # OCEAN SURFACE
     surface = OceanSurface()
-    surface.load(ocean_file, compute=['D', 'V'])
-    surface.t = 0.
+    surface.load(ocean_file, compute=['D', 'V'] if plot_surface else ['V'])
+    scene = (None if getattr(surface, 'scene_azimuth_length', None) is None
+             else SurfaceScene.from_saved_surface(surface))
+    if scene is None:
+        surface.t = 0.
+        velocity = surface
+    else:
+        velocity = scene.region(slice(None), 0., ('Vx', 'Vz'))
 
     # OUTPUT FILE
     output = open(output_file, 'w')
@@ -191,22 +198,19 @@ def ati_process(cfg_file, insar_output_file, ocean_file, output_file, *,
     az_grid_spacing = (v_ground/az_sampling)
     surface_counts, _ = multilook_window(
         (surface.dy, surface.dx), ml_win, resolution=effective_resolution,
-        image_shape=surface.Vx.shape)
+        image_shape=velocity.Vx.shape)
     surface_az_ml, surface_rg_ml = map(int, surface_counts)
 
     # SURFACE RADIAL VELOCITY
-    v_radial_surf = surface.Vx*np.sin(inc_angle) - surface.Vz*np.cos(inc_angle)
+    v_radial_surf = velocity.Vx*np.sin(inc_angle) - velocity.Vz*np.cos(inc_angle)
     v_radial_surf_ml = utils.smooth(utils.smooth(v_radial_surf, surface_rg_ml, axis=1, window=ml_win), surface_az_ml, axis=0, window=ml_win)
     v_radial_surf_mean = np.mean(v_radial_surf)
     v_radial_surf_std = np.std(v_radial_surf)
     v_radial_surf_ml_std = np.std(v_radial_surf_ml)
 
     # SURFACE HORIZONTAL VELOCITY
-    v_horizo_surf = surface.Vx
-    v_horizo_surf_ml = utils.smooth(utils.smooth(v_horizo_surf, surface_rg_ml, axis=1, window=ml_win), surface_az_ml, axis=0, window=ml_win)
-    v_horizo_surf_mean = np.mean(v_horizo_surf)
-    v_horizo_surf_std = np.std(v_horizo_surf)
-    v_horizo_surf_ml_std = np.std(v_horizo_surf_ml)
+    v_horizo_surf_mean, v_horizo_surf_std = np.mean(velocity.Vx), np.std(velocity.Vx)
+    del velocity
 
     # Expected mean azimuth shift
     avg_az_shift = - v_radial_surf_mean / v_ground * sr0
@@ -221,7 +225,7 @@ def ati_process(cfg_file, insar_output_file, ocean_file, output_file, *,
 
     # Get dimensions & calculate region of interest
     rg_span = surface.Lx
-    az_span = surface.Ly
+    az_span = surface.Ly if scene is None else scene.Ly
 
     # First dimension is number of channels, second is number of pols
     ch_dim = i_all.shape[0:2]
@@ -239,7 +243,7 @@ def ati_process(cfg_file, insar_output_file, ocean_file, output_file, *,
         raise ValueError('InSAR ROI has no full multilook windows; reduce resolution or enlarge the scene')
     interior = (slice(int(left[0]), int(stop[0])), slice(int(left[1]), int(stop[1])))
     if grid_origin is None:
-        grid_origin = (-surface.Ly / 2, 0.)
+        grid_origin = (-az_span / 2, 0.)
         origin_source = 'legacy assumed scene origin; regenerate InSAR for exact coordinates'
         print(origin_source)
     else:
@@ -282,8 +286,10 @@ def ati_process(cfg_file, insar_output_file, ocean_file, output_file, *,
     # SURFACE HEIGHT
     if plot_surface:
         plt.figure()
-        plt.imshow(surface.Dz, cmap="ocean",
-                   extent=[0, surface.Lx, 0, surface.Ly], origin='lower')
+        height = surface.Dz if scene is None else scene.region(slice(None), 0., ('Dz',)).Dz
+        plt.imshow(height, cmap="ocean",
+                   extent=[0, rg_span, 0, az_span], origin='lower')
+        del height
         plt.title('Surface Height')
         plt.xlabel('Ground range [m]')
         plt.ylabel('Azimuth [m]')

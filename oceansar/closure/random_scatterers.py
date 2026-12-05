@@ -1,5 +1,7 @@
 """Memory-efficient decorrelating complex scatterers from a shared sequence."""
 
+from copy import copy
+
 import numpy as np
 from numba import njit
 
@@ -65,6 +67,15 @@ class randomscat_ts:
             integers = rng.randint
         self._packed_indices = integers(0, 4*self.N, size=dim, dtype=np.uint32)
         self.Fs = Fs
+
+    def for_rows(self, rows, columns, seed):
+        """Share the time sequence and generate packed draws keyed by global row."""
+        result = copy(self)
+        result._packed_indices = np.empty((rows.stop-rows.start, columns), dtype=np.uint32)
+        for row, packed in zip(range(rows.start, rows.stop), result._packed_indices):
+            rng = np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(row,)))
+            packed[:] = rng.integers(0, 4*self.N, size=columns, dtype=np.uint32)
+        return result
 
     @property
     def ind0(self):

@@ -36,6 +36,7 @@ from oceansar.l2_processing_core.cross_spectrum import (
     outlier_removal, welch_xspec as _welch_xspec,
 )
 from oceansar.surfaces import OceanSurface
+from oceansar.surfaces.scene import SurfaceScene
 
 __author__ = "Paco Lopez Dekker"
 __email__ = "F.LopezDekker@tudeft.nl"
@@ -433,7 +434,6 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
     # OCEAN SURFACE
     surface = OceanSurface()
     surface.load(ocean_file, compute=['V'])
-    surface.t = 0.
 
     # OTHER INITIALIZATIONS
     # Enable TeX
@@ -452,9 +452,18 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
     az_grid_spacing = (v_ground/prf)
 
     # SURFACE RADIAL VELOCITY
-    v_radial_surf = surface.Vx*np.sin(inc_angle) - surface.Vz*np.cos(inc_angle)
-    v_radial_surf_mean = np.mean(v_radial_surf)
-    v_radial_surf_std = np.std(v_radial_surf)
+    rg_span = float(surface.Lx)
+    if getattr(surface, 'scene_azimuth_length', None) is None:
+        surface.t = 0.
+        v_radial_surf = surface.Vx*np.sin(inc_angle) - surface.Vz*np.cos(inc_angle)
+        v_radial_surf_mean, v_radial_surf_std = np.mean(v_radial_surf), np.std(v_radial_surf)
+        az_span = float(surface.Ly)
+        del v_radial_surf
+    else:
+        scene = SurfaceScene.from_saved_surface(surface)
+        az_span = scene.Ly
+        v_radial_surf_mean, v_radial_surf_std = scene.radial_velocity_moments(0., inc_angle)
+        del scene
 
     # Expected mean azimuth shift
     avg_az_shift = - v_radial_surf_mean / v_ground * sr0
@@ -465,8 +474,7 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
 
     # Only scene dimensions and velocity statistics are needed below. Release
     # the large Fourier/surface grids before generating all sublook images.
-    rg_span, az_span = float(surface.Lx), float(surface.Ly)
-    del surface, v_radial_surf
+    del surface
     rg_size = proc_data[0].shape[2]
     az_size = proc_data[0].shape[1]
 
