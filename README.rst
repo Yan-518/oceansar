@@ -1,55 +1,78 @@
-Background and Purpose
-======================
+OceanSAR
+========
 
-OCEANSAR (Ocean SAR simulator) provides a number of tools to simulate SAR (and other radar) observations of ocean surfaces. It provides:
+OceanSAR simulates synthetic aperture radar (SAR) and other radars observations 
+of the ocean. Staring from directional wave spectra, it generates time-evolving 
+ocean surfaces, models Bragg and specular scattering, and simulates single- and
+multichannel radar acquisitions. SAR configurations include stripmap and
+ScanSAR, with configurable along-track and cross-track baselines for
+quasi-monostatic geometries.
 
-* Routines to calculate a number of directional wave spectra.
-* Routines to calculate time-varying (Lagrangian) ocean surfaces applying linear wave theory.
-* Code to calculate the instantaneous NRCS for *Bragg scatterting* and for *specular scattering*.
-* Code to calculate time varying complex scattering coefficients (and their temporal evolution) considering the various scattering mechanisms considered.
-* Code to simulate single-channel or multi-channel radar (SAR) data. Currently more or less arbitrary combinations of cross-track and along-track baselines are supported, but restricted to a quasi-monostatic geometries.
+Start with a notebook
+=====================
 
-The code is highly flexible and can be customized to particular radar concepts. For example, we have recently added code to simulate radar signals emulating SKIM's configuration.
+Jupyter notebooks are the easiest way to run OceanSAR. They let you choose
+a configuration, run the simulation in stages, and inspect progress and
+diagnostic plots as you work.
 
-A bit of history
-================
-
-The code evolved from a simulator of marine radar images, under the name Wavesim, implemented in IDL by Paco Lopez-Dekker as part of a project for Prosensing Inc., in 2003. The code was extended and improved by Gordon Farquharson to simulate FOPAIR acquisitions, an later, still in IDL, futher extended to be able to simulate SAR images. 
-
-In 2011, the code was ported to Python by Gerhard Marull Paretas, who also added:
-
-* MPI support in order to speed-up the wave simulation.
-* Various PO scattering models.
-
-The Python code was used as a base for OASIS, a software tool to simulate along-track-interferometric acquisitions with
-the future generation European C-band SAR systems (post Sentinel-1) in a  project carried out at the Microwaves and
-Radar Institute (DLR) for the European Space Agency (ESA).
-
-Since then, Paco Lopez Dekker added partial support for polarimetric acquisitions, the simulation of formation flying concepts, and derived a version to simulate SKIM.
-
-Usage
-=====
-To simulate a SAR system, the recommended approach is to run the sarsim.ipynb notebook, where you have to specify the configuration file to be used.   
-Alternatively, the simulation can be run from the command line as follows:
-
-python path-to-oceansar/oceansar/radarsim/oceansar_sarsim.py config_file.cfg
-
-This runs a single-process (i.e. no MPI) **OCEANSAR** simulation which relies heavily on numba to speed things up. The main script runs four modules:
-
-1. The raw data generator, which produces multi-channel raw data.
-2. A sar processing module that generates the corresponding SLCs.
-3. A L1b InSAR module that corregisters, removes the flat-earth phase (optionally), and computes the multi-looked interferograms (or in fact all the required elements of the covariance matrix for all the channels).
-4. A prototype ATI post-processor. 
-
-Given that the simulator can handle arbitrary combinations of baselines, it is difficult to write a generic ATI or eventually XTI processor, so it is expected that these components would be customized by users for their particular application or configuration.
+* `SAR simulation <Notebooks/sarsim.ipynb>`_ is the main notebook for generating
+  raw echoes and focusing them into single-look complex (SLC) images. Depending
+  on the configuration, it can also estimate Doppler centroids, process
+  interferometry and along-track interferometry (ATI), and compute wave
+  cross-spectra. Start with the small `stripmap example <par/sim_example.cfg>`_
+  or use the `ROSE-L example <par/sim_example_rosel.cfg>`_ for ScanSAR.
 
 
-General Roadmap
+Open the notebook with a Python kernel that has OceanSAR and its dependencies
+available. Set ``cfg_file`` to the path of your chosen configuration and set
+``path`` in its ``[sim]`` section to a writable output directory. The run flags
+in ``[sim]`` select which stages to execute. In the SAR notebook, run the setup,
+configuration, and **Run oceansar** cells in order. The **Wave cross-spectra**
+cell can also be run separately using existing SLC and ocean files. 
+
+Performance and large scenes
+============================
+
+OceanSAR is optimized for fast simulation, including the computationally
+intensive step of generating raw radar echoes. The simulator also offers
+memory-saving options for larger scenes on machines with limited RAM.
+
+For long SAR scenes where a repeating ocean surface is appropriate, set
+``[ocean] periodic_azimuth_length`` to a repeat length in metres and enable
+``[srg] factorize=True``. OceanSAR processes successive along-track regions
+and combines their echo contributions into one raw data product. Choose
+``[sim] memory_limit_gib`` to monitor memory use and stop a SAR stage as it
+approaches the configured budget. See the `SAR processing guide
+<SAR_PROCESSING.md>`_ for details.
+
+Command-line runs
+=================
+
+For scripted or unattended SAR runs, the command-line entry point is also
+available. From the repository root, with the configuration set up as
+described above, run::
+
+    python -m oceansar.radarsim.oceansar_sarsim par/sim_example.cfg
+
+Project history
 ===============
 
-Aside from extending OCEANSAR to RAR concepts, such as **SKIM** (currently in progress), current emphasis is on extending simulation capabilities to the bistatic case, with the **Harmony** mission concept as reference scenario.
+OceanSAR began as Wavesim, an IDL simulator of marine radar images developed by
+Paco López-Dekker for Prosensing Inc. in 2003. Gordon Farquharson extended it to
+simulate FOPAIR acquisitions and later SAR images. Gerhard Marull Paretas
+ported the code to Python in 2011 and added MPI support for wave simulation and
+physical optics scattering models.
 
-Things to be done:
+The Python code became the basis for OASIS, a tool for simulating along-track
+interferometric acquisitions for future European C-band SAR systems. The
+Microwaves and Radar Institute at DLR carried out that work for the European
+Space Agency. Paco López-Dekker later added partial support for polarimetric
+acquisitions and formation-flying concepts, and developed a version for the
+SKIM mission concept.
 
-* Include models for breaking waves and/or white capping.
-* Generalize simulator to bistatic geometries (some of the needed components are already partially implemented).
+Development goals
+=================
+
+* Add scattering models for breaking waves and whitecaps.
+* Extend simulation capabilities to bistatic geometries, with Harmony as a
+  reference scenario.

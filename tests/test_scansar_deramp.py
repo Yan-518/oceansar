@@ -6,6 +6,8 @@ import numpy as np
 from oceansar.sar_l1.sar_processor import (
     scansar_azimuth_focus,
     scansar_deramp_phase,
+    scansar_hybrid_deramp_frequency,
+    scansar_hybrid_deramp_phase,
     geohistory_doppler_sine,
 )
 
@@ -15,6 +17,28 @@ class ScanSARDerampTests(unittest.TestCase):
     v_eff = 7200.086177
     wavelength = .238403545
     ranges = np.array([782975.13646654, 788031.05967981])
+
+    def test_hybrid_phase_integrates_the_closest_feasible_doppler_centre(self):
+        midpoint, duration, bandwidth = .23, 1.2, 400.
+        start, stop = midpoint - duration/2, midpoint + duration/2
+        times = midpoint + np.array([-.6, -.3, 0., .3, .6])[:, None]
+        args = (self.ranges, self.v_eff, self.wavelength, start, stop, bandwidth)
+
+        def doppler(offset):
+            return (2*self.v_eff**2*offset
+                    / (self.wavelength*np.hypot(self.ranges, self.v_eff*offset)))
+
+        expected = np.clip(0., doppler(times-stop)+bandwidth/2,
+                          doppler(times-start)-bandwidth/2)
+        np.testing.assert_allclose(scansar_hybrid_deramp_frequency(times, *args), expected,
+                                   atol=1e-10)
+        phase = scansar_hybrid_deramp_phase(times, *args)
+        np.testing.assert_array_equal(phase[2], 0.)
+        np.testing.assert_allclose(phase, phase[::-1], atol=1e-10)
+        step = 1e-6
+        derivative = (scansar_hybrid_deramp_phase(times+step, *args)
+                      - scansar_hybrid_deramp_phase(times-step, *args)) / (4*np.pi*step)
+        np.testing.assert_allclose(derivative, expected, atol=1e-7)
 
     def phase(self, size, start_time, prf):
         return scansar_deramp_phase(
