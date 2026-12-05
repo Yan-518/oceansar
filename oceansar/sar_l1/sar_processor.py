@@ -34,6 +34,7 @@ from oceansar.radarsim.point_targets import point_target_indices
 from oceansar.radarsim.antenna_model import SarAntenna, resolve_acquisition
 from oceansar.ocs_io import product_metadata as metadata
 from oceansar.utils.plotting import finish_plot
+from oceansar.surfaces.scene import azimuth_cell_centres
 
 
 def make_geohistory(cfg, inc_angle, fit_half_span=1.0):
@@ -116,7 +117,9 @@ def scene_coordinates(cfg):
             nx = int(utils.optimize_fftsize(nx, cfg.ocean.fft_max_prime))
             ny = int(utils.optimize_fftsize(ny, cfg.ocean.fft_max_prime))
     x = np.linspace(-cfg.ocean.Lx/2., cfg.ocean.Lx/2., nx)
-    y = np.linspace(-cfg.ocean.Ly/2., cfg.ocean.Ly/2., ny)
+    y = (azimuth_cell_centres(ny, cfg.ocean.dy)
+         if getattr(cfg.ocean, 'azimuth_cell_centres', False)
+         else np.linspace(-cfg.ocean.Ly/2., cfg.ocean.Ly/2., ny))
     return x, y
 
 

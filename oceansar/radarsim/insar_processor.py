@@ -32,6 +32,7 @@ from oceansar.ocs_io import product_metadata as metadata
 from oceansar.utils.plotting import finish_plot as finish_figure
 from oceansar import constants as const
 from oceansar.surfaces import OceanSurface
+from oceansar.surfaces.scene import SurfaceScene
 from oceansar.l2_processing_core import multilook_window, multilook_report
 
 
@@ -169,8 +170,9 @@ def insar_process(cfg_file, proc_output_file, ocean_file, output_file, *, plot_s
 
     # OCEAN SURFACE
     surface = OceanSurface()
-    surface.load(ocean_file, compute=['D', 'V'])
-    surface.t = 0.
+    surface.load(ocean_file, compute=['D', 'V'] if plot_surface else ['V'])
+    scene = (None if getattr(surface, 'scene_azimuth_length', None) is None
+             else SurfaceScene.from_saved_surface(surface))
 
     # OUTPUT FILE
     # output = open(output_file, 'w')
@@ -199,28 +201,13 @@ def insar_process(cfg_file, proc_output_file, ocean_file, output_file, *, plot_s
     if target_resolution is not None:
         ml_report += "  Target resolution (m): " + str(np.broadcast_to(target_resolution, (2,)).tolist()) + "\n"
     print(ml_report)
-    # Match the physical averaging width on the ocean grid, independently per axis.
-    surface_counts, _ = multilook_window(
-        (surface.dy, surface.dx), ml_win, resolution=effective_resolution,
-        image_shape=surface.Vx.shape)
-    surface_az_ml, surface_rg_ml = map(int, surface_counts)
-
-    # SURFACE RADIAL VELOCITY
-    #print("current vector: %f, %f" % (surface.current[0], surface.current[1]))
-    v_radial_surf = surface.Vx*np.sin(inc_angle) - surface.Vz*np.cos(inc_angle)
-    #print("Mean Vx: %f; Mean Vz: %f" % (np.mean(surface.Vx), np.mean(surface.Vz)))
-    v_radial_surf_ml = utils.smooth(utils.smooth(v_radial_surf, surface_rg_ml, axis=1, window=ml_win), surface_az_ml, axis=0, window=ml_win)
-    v_radial_surf_mean = np.mean(v_radial_surf)
-    #print("Mean radial velocity: %f" % (v_radial_surf_mean))
-    v_radial_surf_std = np.std(v_radial_surf)
-    v_radial_surf_ml_std = np.std(v_radial_surf_ml)
-
-    # SURFACE HORIZONTAL VELOCITY
-    v_horizo_surf = surface.Vx
-    v_horizo_surf_ml = utils.smooth(utils.smooth(v_horizo_surf, surface_rg_ml, axis=1, window=ml_win), surface_az_ml, axis=0, window=ml_win)
-    v_horizo_surf_mean = np.mean(v_horizo_surf)
-    v_horizo_surf_std = np.std(v_horizo_surf)
-    v_horizo_surf_ml_std = np.std(v_horizo_surf_ml)
+    if scene is None:
+        surface.t = 0.
+        v_radial_surf = surface.Vx*np.sin(inc_angle) - surface.Vz*np.cos(inc_angle)
+        v_radial_surf_mean, v_radial_surf_std = np.mean(v_radial_surf), np.std(v_radial_surf)
+        del v_radial_surf
+    else:
+        v_radial_surf_mean, v_radial_surf_std = scene.radial_velocity_moments(0., inc_angle)
 
     # Expected mean azimuth shift
     # sr0 = geosar.inc_to_sr(inc_angle, alt)
@@ -235,7 +222,7 @@ def insar_process(cfg_file, proc_output_file, ocean_file, output_file, *, plot_s
 
     # Get dimensions & calculate region of interest
     rg_span = surface.Lx
-    az_span = surface.Ly
+    az_span = surface.Ly if scene is None else scene.Ly
     rg_size = proc_data[0].shape[2]
     az_size = proc_data[0].shape[1]
     if sin_az is not None and sin_az.size != az_size:
@@ -389,8 +376,10 @@ def insar_process(cfg_file, proc_output_file, ocean_file, output_file, *, plot_s
     # SURFACE HEIGHT
     if plot_surface:
         plt.figure()
-        plt.imshow(surface.Dz, cmap="ocean",
-                   extent=[0, surface.Lx, 0, surface.Ly], origin='lower')
+        height = surface.Dz if scene is None else scene.region(slice(None), 0., ('Dz',)).Dz
+        plt.imshow(height, cmap="ocean",
+                   extent=[0, rg_span, 0, az_span], origin='lower')
+        del height
         plt.title('Surface Height')
         plt.xlabel('Ground range [m]')
         plt.ylabel('Azimuth [m]')
