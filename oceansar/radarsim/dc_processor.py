@@ -244,12 +244,12 @@ def dc_process(cfg_file, proc_output_file, output_file=None, *, resolution=None,
         bound_status = ('disabled' if not bound else 'not implemented for this acquisition mode'
             if operation_mode != 'scansar' else 'missing positive range bandwidth/incidence metadata'
             if range_resolution is None else 'annotated: approximate nominal-acquisition floor')
-        model = None
-        if operation_mode == 'scansar' and (correction or (bound and range_resolution is not None)):
+        use_response = operation_mode == 'scansar' and (correction or (bound and range_resolution is not None))
+        if use_response:
             from oceansar.radarsim.scansar_dc import scansar_response_model
-            model = scansar_response_model(cfg, reader)
         channel_results = []
         for channel_index in channels:
+            model = scansar_response_model(cfg, reader, channel=channel_index) if use_response else None
             results = []
             for index in selected:
                 # Read only the selected channel/polarization, preserving fill masks.

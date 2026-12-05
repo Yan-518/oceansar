@@ -28,7 +28,8 @@ def _antenna_model(cfg, ghist, look, frequencies, f0, antennas=None):
 
 def write_scansar_dc_metadata(cfg, proc_file, *, ghist, look, frequencies,
                               beam_pattern, common_band_filter, v_eff,
-                              raw_az0, raw_az_size, fs_az, v_ground, antennas=None):
+                              raw_az0, raw_az_size, fs_az, v_ground, antennas=None,
+                              channel_antenna_field=None):
     """Record the actual focusing model needed for ScanSAR DC calibration.
 
     Parameters
@@ -43,8 +44,10 @@ def write_scansar_dc_metadata(cfg, proc_file, *, ghist, look, frequencies,
         Reference look angle in radians, as used by the focuser.
     frequencies : 1D array
         Actual processing FFT frequencies in Hz, in FFT order.
-    beam_pattern : 1D array
-        Complex/amplitude antenna pattern divided out by the focuser.
+    beam_pattern : array
+        Actual complex fields divided out by the focuser, with axes
+        (channel, processing frequency). A 1D shared field is accepted
+        when channel_antenna_field is omitted.
     common_band_filter : 1D array
         Actual deramped-domain amplitude weighting, in FFT order.
     v_eff : float
@@ -59,8 +62,11 @@ def write_scansar_dc_metadata(cfg, proc_file, *, ghist, look, frequencies,
         Ground-track velocity in m/s.
 
     antennas : SarAntenna, optional
-        Acquired antenna model loaded from the raw header by the focuser.
-        None constructs the model from cfg.
+        Shared acquired model when channel_antenna_field is omitted.
+        None constructs the shared model from cfg.
+    channel_antenna_field : callable, optional
+        Evaluate the acquired complex field for a channel index and an array
+        of Doppler direction cosines before processing equalization.
 
     Returns
     -------
@@ -82,22 +88,35 @@ def write_scansar_dc_metadata(cfg, proc_file, *, ghist, look, frequencies,
                  / (constants.c/f0*float(proc_file.get('sr0')))
                  + float(cfg.processing.doppler_bw)/2 + 150.)
     physical_f = np.linspace(-extent, extent, 8193)
-    power, _ = _antenna_model(cfg, ghist, look, physical_f, f0, antennas)
+    num_ch = dataset['slc_r'].shape[0]
+    if channel_antenna_field is None:
+        power, _ = _antenna_model(cfg, ghist, look, physical_f, f0, antennas)
+        power = np.broadcast_to(power, (num_ch, physical_f.size))
+    else:
+        from oceansar.sar_l1.sar_processor import geohistory_doppler_sine
+        sine = geohistory_doppler_sine(ghist, look, physical_f, f0)
+        power = np.stack([abs(channel_antenna_field(ch, sine))**2 for ch in range(num_ch)])
+    beam_pattern = np.asarray(beam_pattern)
+    expected_shape = (num_ch, len(frequencies))
+    if channel_antenna_field is None and beam_pattern.ndim == 1:
+        beam_pattern = np.broadcast_to(beam_pattern, expected_shape)
+    if beam_pattern.shape != expected_shape or power.shape != (num_ch, physical_f.size):
+        raise ValueError('ScanSAR antenna metadata must match the SLC channels and Doppler grids')
     order = np.argsort(frequencies)
     inverse = np.zeros_like(beam_pattern, dtype=float)
     np.divide(1., abs(beam_pattern)**2, out=inverse, where=abs(beam_pattern) > 0)
     dataset.createDimension('dc_antenna_frequency', physical_f.size)
     dataset.createDimension('dc_processing_frequency', len(frequencies))
-    for name, values, dimension, units in (
-            ('dc_antenna_frequency', physical_f, 'dc_antenna_frequency', 'Hz'),
-            ('dc_antenna_power', power, 'dc_antenna_frequency', '1'),
-            ('dc_processing_frequency', np.asarray(frequencies)[order], 'dc_processing_frequency', 'Hz'),
-            ('dc_equalization_power', inverse[order], 'dc_processing_frequency', '1'),
-            ('dc_processing_power', abs(common_band_filter[order])**2, 'dc_processing_frequency', '1')):
-        variable = dataset.createVariable(name, 'f8', (dimension,))
+    for name, values, dimensions, units in (
+            ('dc_antenna_frequency', physical_f, ('dc_antenna_frequency',), 'Hz'),
+            ('dc_antenna_power', power, ('ch_dim', 'dc_antenna_frequency'), '1'),
+            ('dc_processing_frequency', np.asarray(frequencies)[order], ('dc_processing_frequency',), 'Hz'),
+            ('dc_equalization_power', inverse[:, order], ('ch_dim', 'dc_processing_frequency'), '1'),
+            ('dc_processing_power', abs(common_band_filter[order])**2, ('dc_processing_frequency',), '1')):
+        variable = dataset.createVariable(name, 'f8', dimensions)
         variable[:] = values
         variable.units = units
-    dataset.setncatts(dict(acquisition_mode='scansar', dc_response_model='hyperbolic-burst-v1',
+    dataset.setncatts(dict(acquisition_mode='scansar', dc_response_model='hyperbolic-burst-v2',
         dc_burst_start_s=float(raw_az0/v_ground-.5/fs_az),
         dc_burst_stop_s=float(raw_az0/v_ground+(raw_az_size-.5)/fs_az),
         dc_effective_velocity_m_s=float(v_eff),
@@ -105,7 +124,7 @@ def write_scansar_dc_metadata(cfg, proc_file, *, ghist, look, frequencies,
         dc_response_range_dependent=int(getattr(cfg.processing, 'range_dependent_azimuth', True))))
 
 
-def scansar_response_model(cfg, reader):
+def scansar_response_model(cfg, reader, *, channel=0):
     """Load a saved ScanSAR response model or reconstruct it from explicit inputs.
 
     Parameters
@@ -116,13 +135,15 @@ def scansar_response_model(cfg, reader):
         ideal raw header supplies pulse timing when available.
     reader : ProcFile
         Open focused SLC with sampling, range, speed and reramp metadata.
+    channel : int, optional
+        Zero-based SLC channel whose acquired and applied responses are used.
 
     Returns
     -------
     dict
         Sampled power/derivative, fixed equalization and processing window,
         burst times in seconds, speeds in m/s and carrier/sampling in Hz.
-        Includes a cache for repeated channel/polarization window geometry.
+        Includes a cache for repeated polarization window geometry.
     """
     source = reader.__file__
     scalar = lambda name: float(np.asarray(reader.get(name)).item())
@@ -131,10 +152,14 @@ def scansar_response_model(cfg, reader):
     model = dict(fs=fs, f0=scalar('f0'), v_ground=scalar('v_ground'),
                  sr0=scalar('sr0'), rg_sampling=scalar('rg_sampling'),
                  az0=scalar('az0'), reramp=bool(scalar('reramp')), cache={})
-    if getattr(source, 'dc_response_model', '') == 'hyperbolic-burst-v1':
-        model.update(f=reader.get('dc_antenna_frequency'), power=reader.get('dc_antenna_power'),
+    version = getattr(source, 'dc_response_model', '')
+    if version != 'hyperbolic-burst-v2' and 'cumulative_channel_counts' in source.ncattrs():
+        raise ValueError('Refocus the cumulative-channel ScanSAR SLC to save per-channel antenna metadata')
+    if version in ('hyperbolic-burst-v1', 'hyperbolic-burst-v2'):
+        selection = (channel, slice(None)) if version == 'hyperbolic-burst-v2' else slice(None)
+        model.update(f=reader.get('dc_antenna_frequency'), power=source['dc_antenna_power'][selection],
                      processing_f=reader.get('dc_processing_frequency'),
-                     inverse=reader.get('dc_equalization_power'),
+                     inverse=source['dc_equalization_power'][selection],
                      window=reader.get('dc_processing_power'),
                      v_eff=float(source.dc_effective_velocity_m_s),
                      start=float(source.dc_burst_start_s), stop=float(source.dc_burst_stop_s),

@@ -1208,6 +1208,15 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
     slc = []
     filter_cache = {}
     output_az0 = None
+    beam_patterns = []
+
+    def channel_antenna_field(channel, direction_cosine):
+        field = antennas.field(direction_cosine)
+        if cumulative_channel_counts is not None:
+            # A prefix sum includes the coherent ATI array factor.
+            field = cumulative_channel_antenna_field(
+                field, b_ati, f0, direction_cosine, cumulative_channel_counts[channel])
+        return field
 
     ########################
     # PROCESSING MAIN LOOP #
@@ -1277,14 +1286,9 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
         # Antenna response in the original azimuth-Doppler domain.
         ## FIXME this will not work for a long separation betwen Tx and Rx!!!
         sin_az = geohistory_doppler_sine(ghist, look_focus, fa, f0)
-        beam_pattern = antennas.field(sin_az)
-        if cumulative_channel_counts is not None:
-            # A prefix sum has a channel-count-dependent effective response:
-            # the shared antenna field times the coherent ATI array factor.
-            beam_pattern = cumulative_channel_antenna_field(
-                beam_pattern, b_ati, f0, sin_az,
-                cumulative_channel_counts[ch])
-        beam_pattern = processing_antenna_pattern(cfg, beam_pattern)
+        beam_pattern = processing_antenna_pattern(cfg, channel_antenna_field(ch, sin_az))
+        if operation_mode == 'scansar':
+            beam_patterns.append(beam_pattern)
         #fa[az_size/2:] = fa[az_size/2:] - prf
         filter_key = (az_size, rg_size)
         if filter_key not in filter_cache:
@@ -1480,10 +1484,10 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
         proc_file.__file__.azimuth_zero_padding_samples = np.array(
             [az_insert_start, az_size-az_insert_stop], dtype=np.int64)
         from oceansar.radarsim.scansar_dc import write_scansar_dc_metadata
-        write_scansar_dc_metadata(cfg, proc_file, antennas=antennas, ghist=ghist, look=look_focus,
-            frequencies=fa, beam_pattern=beam_pattern, common_band_filter=common_band_filter,
+        write_scansar_dc_metadata(cfg, proc_file, ghist=ghist, look=look_focus,
+            frequencies=fa, beam_pattern=np.stack(beam_patterns), common_band_filter=common_band_filter,
             v_eff=v_eff, raw_az0=float(az0), raw_az_size=raw_data.shape[-2],
-            fs_az=float(prf), v_ground=float(v_ground))
+            fs_az=float(prf), v_ground=float(v_ground), channel_antenna_field=channel_antenna_field)
         for name, values, units, description in (
                 ('scansar_slant_range', output_slant_range, 'm',
                  'Closest-approach slant range of each SLC range bin'),
