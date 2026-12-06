@@ -66,6 +66,8 @@ class UnresolvedTiltTests(unittest.TestCase):
         expected = np.stack([trapezoid(field*pdf, x=offset, axis=-1) for field in samples])[:, :, None]
         np.testing.assert_allclose(direct.rcs(azimuth, slopes_x, slopes_y), expected, rtol=.01, atol=1e-8)
         np.testing.assert_allclose(lut.rcs(azimuth, slopes_x, slopes_y), expected, rtol=.015, atol=1e-8)
+        fixed = direct.rcs_fixed_look(azimuth, slopes_x, slopes_y, .04, .04)
+        np.testing.assert_allclose(fixed, expected, rtol=.015, atol=1e-8)
         self.assertGreater(lut.tilt_metadata()['bragg_unresolved_slope_cov_xy'], 0.)
 
     def test_fully_resolved_tilt_preserves_powers(self):

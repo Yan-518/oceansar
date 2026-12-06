@@ -162,18 +162,52 @@ class RCSRomeiser97():
         # Work one azimuth at a time. Extra parallel slopes supply the
         # Gaussian tails at the edge of the range of resolved slopes.
         for index, az in enumerate(azimuths):
-            cos_az, sin_az = np.cos(az), np.sin(az)
-            sigma_cells = projected_slope_rms(self._tilt_covariance, az)/step
-            pad = int(np.ceil(5*sigma_cells))
-            p = parallel[0, 0] + np.arange(-pad, nx + pad)[None, :]*step
-            diffx = cos_az*p - sin_az*transverse
-            diffy = sin_az*p + cos_az*transverse
-            powers = self.rcs_numba(az, diffx, diffy)
-            for table, field in zip(tables, powers if self.pol == 'DP' else (powers,)):
-                if pad:
-                    field = gaussian_filter1d(field, sigma_cells, axis=-1, truncate=5.)
-                table[:, index] = field[..., pad:pad+nx]
+            for table, field in zip(tables, self._tilt_lut_plane(az, parallel[0], transverse[:, 0], step)):
+                table[:, index] = field
         return tables if self.pol == 'DP' else tables[0]
+
+    def _tilt_lut_plane(self, azimuth, parallel, transverse, step):
+        cos_az, sin_az = np.cos(azimuth), np.sin(azimuth)
+        sigma_cells = projected_slope_rms(self._tilt_covariance, azimuth)/step
+        pad = int(np.ceil(5*sigma_cells))
+        nx = parallel.size
+        p = parallel[0] + np.arange(-pad, nx + pad)[None, :]*step
+        t = transverse[:, None]
+        fields = self.rcs_numba(azimuth, cos_az*p - sin_az*t, sin_az*p + cos_az*t)
+        fields = fields if self.pol == 'DP' else (fields,)
+        if pad:
+            return tuple(gaussian_filter1d(field, sigma_cells, axis=-1, truncate=5.)[..., pad:pad+nx]
+                         for field in fields)
+        return fields
+
+    def rcs_fixed_look(self, azimuth, diffx, diffy, rmss_x, rmss_y):
+        """Use one tilt LUT plane at a scalar look and incidence angle."""
+        if self._tilt_covariance is None:
+            return self.rcs(azimuth, diffx, diffy)
+        cos_az, sin_az = np.cos(azimuth), np.sin(azimuth)
+        p, t = cos_az*diffx + sin_az*diffy, -sin_az*diffx + cos_az*diffy
+        step = .0025
+
+        # Bound table size when choppy facets give a long slope tail.
+        parallel_limit = 5*max(.01, abs(cos_az)*rmss_x + abs(sin_az)*rmss_y)
+        transverse_limit = 5*max(.01, abs(sin_az)*rmss_x + abs(cos_az)*rmss_y)
+
+        def grid_and_indices(slopes, limit):
+            bound = int(np.ceil(limit/step))
+            indices = np.rint(np.clip(slopes/step, -bound, bound)).astype(np.intp)
+            lo, hi = int(indices.min()), int(indices.max())
+            return np.arange(lo, hi+1)*step, indices-lo
+
+        parallel, p_indices = grid_and_indices(p, parallel_limit)
+        transverse, t_indices = grid_and_indices(t, transverse_limit)
+        fields = self._tilt_lut_plane(azimuth, parallel, transverse, step)
+        powers = tuple(field[:, t_indices, p_indices] for field in fields)
+        outside = (np.abs(p) > parallel_limit) | (np.abs(t) > transverse_limit)
+        if np.any(outside):
+            exact = self.rcs(azimuth, diffx[outside][None, :], diffy[outside][None, :])
+            for field, values in zip(powers, exact if self.pol == 'DP' else (exact,)):
+                field[:, outside] = values[:, 0]
+        return powers if self.pol == 'DP' else powers[0]
 
     def _bragg_spectrum(self, wavenumber, direction):
         if self._kudry is not None:

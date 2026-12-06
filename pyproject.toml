@@ -38,6 +38,9 @@ dependencies = [
 [tool.setuptools.packages]
 find = {}
 
+[tool.setuptools.package-data]
+"oceansar.ref_gmfs" = ["LICENSE.stereoid"]
+
 # [tool.setuptools.packages.find]
 # where = ["oceansar"]
 # include =["*"]

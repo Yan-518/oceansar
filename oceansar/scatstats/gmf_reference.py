@@ -3,12 +3,13 @@
 import numpy as np
 import xarray as xr
 
+from oceansar.ref_gmfs import cdop as reference_cdop, cmod5n_forward as reference_cmod5n
 
-def cband_reference(gmf, cmod5n_forward, cdop):
+
+def cband_reference(gmf, cmod5n_forward=reference_cmod5n, cdop=reference_cdop):
     """Evaluate stereoid's CMOD5.N and CDOP on a wind-from, C-band GMF grid.
 
-    The functions are supplied by the caller so stereoid remains an optional
-    notebook dependency. CMOD5.N uses neutral-equivalent U10 and VV. CDOP
+    CMOD5.N uses neutral-equivalent U10 and VV. CDOP
     supplies native ASAR Hz, positive for motion toward the radar.
     """
     if gmf.attrs.get('azimuth_reference') != 'wind_from':

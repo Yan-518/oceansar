@@ -85,7 +85,8 @@ class RadarSurface:
         """Set the local incidence angle and rebuild the geometry-specific scatterers."""
         if not 0 < inc_deg < 90:
             raise ValueError('Incidence angle must be between 0 and 90 degrees')
-        self.inc_angle = np.deg2rad(inc_deg)
+        self.incidence_deg = float(inc_deg)
+        self.inc_angle = np.deg2rad(self.incidence_deg)
         self.sin_inc, self.cos_inc = np.sin(self.inc_angle), np.cos(self.inc_angle)
         self.slope = (bragg_action_slope(self.cfg, self.surface, self.k0, self.inc_angle)
                       if self.hmtf.model == 'orbital_straining' else 0.)
@@ -119,7 +120,21 @@ class RadarSurface:
         return plot_ocean_fields(self.surface, self.hmtf, self.slope,
                                  azimuth=azimuth, time=time, directory=directory)
 
-    def _observe(self, az_deg, keep_fields=False):
+    def _facet_scattering(self, az, slant, *, fixed_look=False):
+        surface = self.surface
+        spec_field = 0j if self.specular is None else nrcs.specular_field(
+            self.specular, az, slant, self.inc_angle, surface.Dz, surface.Diffx, surface.Diffy,
+            surface.Diffxx, surface.Diffyy, surface.Diffxy)
+        if self.bragg is None:
+            return spec_field, (None,) * len(self.pols)
+        if fixed_look:
+            powers = self.bragg.rcs_fixed_look(az, surface.Diffx, surface.Diffy,
+                                               surface.rmss_x, surface.rmss_y)
+        else:
+            powers = self.bragg.rcs(az, surface.Diffx, surface.Diffy)
+        return spec_field, powers if self.pol == 'dp' else (powers,)
+
+    def _observe(self, az_deg, keep_fields=False, *, snapshot_cache=None, fixed_look=False):
         surface = self.surface
         rows, columns = surface.Ny, surface.Nx
         area = surface.dx*surface.dy*rows*columns
@@ -170,28 +185,31 @@ class RadarSurface:
                 modulation_squared += np.einsum('ij,ij->', mod, mod, dtype=float)
 
             slant = position + lx*surface.Dx + ly*surface.Dy - self.cos_inc*surface.Dz
-            spec_field = 0j if self.specular is None else nrcs.specular_field(
-                self.specular, az, slant, self.inc_angle, surface.Dz, surface.Diffx, surface.Diffy,
-                surface.Diffxx, surface.Diffyy, surface.Diffxy)
-            spec_power = np.abs(spec_field)**2
-            spec_cov = 0j if previous_spec is None else np.sum(spec_field*previous_spec.conjugate())
-            previous_spec = spec_field
-            if self.bragg is None:
-                powers = (None,) * len(self.pols)
+            if snapshot_cache is None:
+                spec_field, powers = self._facet_scattering(az, slant, fixed_look=fixed_look)
+                spec_power = np.abs(spec_field)**2
+                spec_cov = 0j if previous_spec is None else np.sum(spec_field*previous_spec.conjugate())
+                previous_spec = spec_field
             else:
-                powers = self.bragg.rcs(az, surface.Diffx, surface.Diffy)
-                if self.pol != 'dp':
-                    powers = (powers,)
-                if want_fields:
-                    phase = -2j*self.k0*slant
-                    cap = 2j*self.k0*c_b*time
-                    propagator = np.exp(np.stack((phase-cap, phase+cap)))
+                key = (self.inc_angle, az)
+                if key not in snapshot_cache:
+                    spec_field, powers = self._facet_scattering(az, slant, fixed_look=fixed_look)
+                    snapshot_cache[key] = np.abs(spec_field)**2, powers
+                spec_power, powers = snapshot_cache[key]
+                spec_cov = 0j
+            if self.bragg is not None and want_fields:
+                phase = -2j*self.k0*slant
+                cap = 2j*self.k0*c_b*time
+                propagator = np.exp(np.stack((phase-cap, phase+cap)))
             scats = tuple(scatterer.scats(time) for scatterer in scatterers)
             for pol, power in zip(self.pols, powers):
                 power_total = np.broadcast_to(spec_power, (rows, columns)).copy()
                 bragg_velocity_sum = 0.
                 if power is not None:
-                    power *= gain
+                    if snapshot_cache is None:
+                        power *= gain
+                    else:
+                        power = power*gain
                     power_total += power[0] + power[1]
                     bragg_velocity_sum = c_b*(power[0].sum(dtype=float) - power[1].sum(dtype=float))
                 sum_power = power_total.sum(dtype=float)
@@ -257,8 +275,13 @@ class RadarSurface:
         return GMF(self.wind_u, grid.azimuth.values, grid.incidence.values,
                    *(field(name) for name in GMF._fields[3:]))
 
-    def gmf_dataset(self, inc_deg, naz=12, *, wind_relative=False):
-        """Generate one sea realization's GMFs, optionally using 0° upwind."""
+    def gmf_dataset(self, inc_deg, naz=12, *, wind_relative=False, use_lut=False, _snapshot_cache=None):
+        """Generate one sea realization's GMFs, optionally using 0° upwind.
+
+        Use one LUT at each GMF look when ``use_lut`` is enabled.
+        """
+        if _snapshot_cache is not None and self.ntimes != 1:
+            raise ValueError('Reusing the scattering snapshot requires ntimes=1')
         incs = np.atleast_1d(np.asarray(inc_deg, dtype=float))
         if int(naz) != naz or naz < 1 or incs.ndim != 1 or not incs.size:
             raise ValueError('Supply one or more incidence angles and a positive azimuth count')
@@ -277,7 +300,7 @@ class RadarSurface:
         for i, inc in enumerate(incs):
             self.set_inc(inc)
             for j, az in enumerate(look_azimuths):
-                sample = self._observe(az)
+                sample = self._observe(az, snapshot_cache=_snapshot_cache, fixed_look=use_lut)
                 for name, prefix in per_pol.items():
                     for p, pol in enumerate(('hh', 'vv')):
                         values = sample[prefix+pol]

@@ -136,6 +136,7 @@ class BraggBackendTests(unittest.TestCase):
             cfg.RWV.burst_length[0] = .08
             cfg.ocean.Lx = 256.
             cfg.ocean.Ly = 512.
+            cfg.ocean.periodic_azimuth_length = 'None'
             cfg.ocean.dx = cfg.ocean.dy = 8.
             cfg.ocean.opt_res = False
             cfg.srg.factorize = True
@@ -181,7 +182,7 @@ class GMFTests(unittest.TestCase):
             outputs = compare_hmtf_gmfs(CONFIG, winds=[8.], incidences=[35.], seeds=[314],
                                          scene_size=(256., 256.), grid_spacing=4., naz=4)
             single = RadarSurface(CONFIG, U10=8., seed=314, pol='vv', t_step=.005,
-                                  scene_size=(256.,256.), grid_spacing=4.)
+                                  hmtf_model='legacy', scene_size=(256.,256.), grid_spacing=4.)
             vv = single.gmf(35., naz=4)
         self.assertEqual(outputs.hmtf_model.values.tolist(), ['off', 'legacy', 'orbital_straining'])
         np.testing.assert_array_equal(outputs.sel(hmtf_model='off').modulation_rms, 0.)
