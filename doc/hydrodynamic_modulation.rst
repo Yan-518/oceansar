@@ -169,6 +169,90 @@ configured swell changes Doppler by about ±0.09 Hz, compared with less
 than 0.001 Hz in the wind-only control.
 
 
+C-band sensitivity to grid spacing, Bragg spectrum and relaxation
+-----------------------------------------------------------------
+
+The resolution comparison keeps the scene dimensions and matches the
+complex Fourier coefficients of the wave modes present on both grids.
+The 1 m grid adds shorter resolved waves and their slopes. Both grids have
+choppy waves and orbital straining enabled. The rows below report the VV
+azimuth RMSE at 5 m/s and 30° incidence for the same C-band case. The
+separate relaxation and native directional spectrum runs use the configured
+2 m grid. Their ocean realizations are paired across scattering models.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Bragg spectrum and spreading
+     - Grid (m)
+     - CMOD5.N RMSE (dB)
+     - CDOP RMSE (Hz)
+   * - Elfouhaily spectrum and spreading
+     - 2
+     - 2.74
+     - 5.31
+   * - Elfouhaily spectrum and spreading
+     - 1
+     - 2.54
+     - 4.43
+   * - Romeiser spectrum, Elfouhaily spreading
+     - 2
+     - 0.53
+     - 4.90
+   * - Romeiser spectrum, Elfouhaily spreading
+     - 1
+     - 0.38
+     - 4.04
+   * - Romeiser spectrum and spreading
+     - 2
+     - 0.68
+     - 5.57
+   * - Kudryavtsev spectrum with stereoid spreading
+     - 2
+     - 4.94
+     - 5.33
+
+Romeiser's radial spectrum brings up the mean NRCS here. With Elfouhaily
+spreading it comes closest to both reference curves at 1 m. The Kudryavtsev
+curve gives a lower mean NRCS in this setup. OceanSAR evaluates the spectrum
+within its own scattering model. The Harmony workbench also includes a
+distinct return from breaking waves. Fast breaking fronts could contribute
+to the measured mean Doppler through that return.
+
+For relaxation rates of 0.0025, 0.1, 0.4 and 1 s⁻¹, the peak even part of
+the Doppler change from modulation off is 0.002, 0.057, 0.146 and 0.180 Hz,
+respectively. CDOP's upwind–downwind pair has a total even component of
+3.19 Hz. Rotating the Bragg modulation off the crest increases the even
+response in this case, and the change is small relative to CDOP's asymmetry.
+
+Optional Kudryavtsev Bragg spectrum
+-----------------------------------
+
+Use ``scat_bragg_spec=kudry_stereoid`` in ``[srg]`` with stereoid on the
+Python path. Keep ``spec_model=elfouhaily`` in ``[ocean]`` for the resolved
+wave surface. The Bragg calculation uses stereoid's native directional
+spectrum for both signs of the Bragg vector, so ``scat_bragg_spread``
+does not enter this calculation. OceanSAR converts stereoid's curvature
+spectrum :math:`B(k,\phi)` to Cartesian elevation density :math:`B/k^4`.
+The angular integral with the polar Jacobian supplies the radial spectrum
+for the orbital-straining action slope.
+
+The stereoid blend is evaluated on the forward template's polar grid
+with 128 radial samples from 500 m to 5 mm wavelength and 72 angular
+samples. It retains the smooth Elfouhaily–Kudryavtsev transition centred
+at :math:`10k_p`, tested against stereoid revision ``85591b5``. At 5 m/s
+and 500 km fetch that is about 2.84 rad/m, or 2.21 m wavelength.
+The axis Nyquist wavelengths on the two explicit surface grids are
+4 m and 2 m. The hMTF driver cutoff is 20 m and nominal Bragg resonance
+is at 5.55 cm. The blend applies within the Bragg spectral lookup. The
+grid sets which waves contribute explicit facet slopes, while the hMTF
+cutoff sets which waves drive the Bragg modulation.
+
+Set ``run_cband_bragg_study=True`` in ``Notebooks/hmtf_gmf.ipynb`` to
+repeat the controls and export the underlying per-seed GMFs if an output
+folder is set.
+
+
 References
 ----------
 
@@ -183,6 +267,11 @@ References
 * Elfouhaily, Chapron, Katsaros and Vandemark (1997), A unified directional
   spectrum for long and short wind-driven waves.
   `Directional spectrum <https://doi.org/10.1029/97JC00467>`_.
+* Kudryavtsev et al. (2014), Impact of wind waves on the air-sea fluxes.
+  `Section 2 and Appendix A <https://doi.org/10.1002/2013JC009412>`_.
+* Romeiser, Alpers and Wismann (1997), An improved composite surface model
+  for the radar backscattering cross section of the ocean surface, Part 1.
+  `Spectrum optimization and validation <https://doi.org/10.1029/97JC00190>`_.
 * Hersbach (2008), CMOD5.N, a C-band geophysical model function for
   equivalent neutral wind. `ECMWF technical memorandum
   <https://www.ecmwf.int/en/elibrary/74795-cmod5n-c-band-geophysical-model-function-equivalent-neutral-wind>`_.

@@ -6,6 +6,7 @@ import numpy as np
 from numexpr import evaluate
 
 from oceansar import constants, spec
+from oceansar.spec.kudry_stereoid import KUDRY_STEREOID, kudry_bragg_spectrum
 
 
 TENSOR_FIELDS = ('hMTFxx', 'hMTFxy', 'hMTFyy')
@@ -91,7 +92,12 @@ def bragg_action_slope(cfg, surface, radar_wavenumber, incidence):
     step = .01
     k = q * np.exp(np.array([-step, step]))
     frequency = np.sqrt(constants.g*k + .072e-3*k**3)
-    spectrum = spec.models[cfg.srg.scat_bragg_spec](k, surface.wind_U_eff, surface.wind_fetch)
+    model = cfg.srg.scat_bragg_spec
+    if model == KUDRY_STEREOID:
+        lookup = kudry_bragg_spectrum(float(surface.wind_U_eff), float(surface.wind_fetch))
+        spectrum = lookup.omnidirectional(k)
+    else:
+        spectrum = spec.models[model](k, surface.wind_U_eff, surface.wind_fetch)
     action = np.asarray(spectrum) / (k * frequency)
     if np.any(~np.isfinite(action) | (action <= 0)):
         raise ValueError('Orbital straining requires positive short-wave action at Bragg resonance')

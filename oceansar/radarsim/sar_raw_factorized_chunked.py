@@ -800,6 +800,9 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
     raw_file.set('num_ch', num_ch)
     raw_file.set('ant_L', ant_l_tx)
     raw_file.__file__.setncatts(hmtf.metadata(hmtf_slope))
+    if scat_bragg_enable:
+        raw_file.__file__.bragg_short_wave_spectrum = rcs_bragg.sw_spec_func
+        raw_file.__file__.bragg_short_wave_spreading = rcs_bragg.sw_dir_func
     metadata.write_sampling(raw_file.__file__, prf, prf)
     labels = ['hh', 'vv'] if str(pol).lower() == 'dp' else [str(pol).lower()]
     metadata.write_geometry(raw_file.__file__, cfg, labels, surface=geometry_surface)

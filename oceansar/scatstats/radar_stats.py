@@ -106,6 +106,11 @@ class RadarSurface:
                 self.specular = nrcs.RCSKA(self.specular_mode, self.k0, surface.x, surface.y,
                                            surface.dx, surface.dy)
 
+    def copy_fourier_modes_from(self, reference):
+        """Pair the surface with a finer RadarSurface on the same scene."""
+        self.surface.copy_fourier_modes_from(reference.surface)
+        self._surface_time = None
+
     def plot_surface(self, azimuth=0., *, time=0., directory=None):
         """Generate the ocean height, slopes and modulation maps and cuts."""
         self._surface_time = None
@@ -288,7 +293,10 @@ class RadarSurface:
                    'time_samples': self.ntimes, 'time_step_s': self.t_step,
                    'scene_size_m': [float(self.surface.Lx), float(self.surface.Ly)],
                    'grid_spacing_m': [float(self.surface.dx), float(self.surface.dy)],
-                   'short_wave_spectrum': self.cfg.srg.scat_bragg_spec,
+                   'long_wave_spectrum': self.cfg.ocean.spec_model,
+                   'short_wave_spectrum': self.bragg.sw_spec_func if self.bragg is not None else 'off',
+                   'short_wave_spreading': self.bragg.sw_dir_func if self.bragg is not None else 'off',
+                   'choppy_waves': int(self.surface.choppy_enable),
                    'doppler_convention': 'negative for increasing propagation range'})
         if wind_relative:
             result = result.assign_coords(look_azimuth=('azimuth', look_azimuths))

@@ -480,6 +480,23 @@ class OceanSurface(object):
 
         state.close()
 
+    def copy_fourier_modes_from(self, source):
+        """Use the same resolved Fourier modes as a finer realization of this scene.
+
+        The wave coefficients include any directional swell. Independently
+        synthesized monochromatic swell retains its own phase.
+        """
+        if (not self.initialized or not source.initialized or
+                (self.Lx, self.Ly) != (source.Lx, source.Ly) or
+                self.Nx > source.Nx or self.Ny > source.Ny):
+            raise ValueError('Matching Fourier modes requires equal scene sizes and a finer source grid')
+        rows = np.rint(np.fft.fftfreq(self.Ny)*self.Ny).astype(int) % source.Ny
+        columns = np.rint(np.fft.fftfreq(self.Nx)*self.Nx).astype(int) % source.Nx
+        scale = (self.Nx*self.Ny)/(source.Nx*source.Ny)
+        self.wave_coefs[:] = scale*source.wave_coefs[np.ix_(rows, columns)]
+        self._wave_coefs_neg_conj[:] = self.wave_coefs[
+            np.ix_(self._neg_y, self._neg_rfft_x)].conj()
+
     def __allocate(self):
         """ Allocates surface properties arrays
             so contiguous memory is ensured (needed by Balancer)

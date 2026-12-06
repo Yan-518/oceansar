@@ -4,6 +4,7 @@ from scipy import interpolate
 
 from oceansar import spec
 from oceansar import spread
+from oceansar.spec.kudry_stereoid import KUDRY_STEREOID, kudry_bragg_spectrum
 
 from oceansar import constants as const
 import numexpr as ne
@@ -51,18 +52,14 @@ class RCSRomeiser97():
         self.inc_angle = inc_angle
         self.d = d
         self.sw_spec_func = sw_spec_func
-        self.sw_dir_func = sw_spread_func
+        self.sw_dir_func = 'native' if sw_spec_func == KUDRY_STEREOID else sw_spread_func
 
-        # Initialize Romeiser Interpolator (to increase speed!)
-        # TODO: Initialize interpolator ONLY in Kb region
-        #use always interpolator
-        #if self.sw_spec_func == 'romeiser97':
-        k = np.arange(1, 2*k0, 0.1)
-        spectrum = self.interpolator = spec.models[self.sw_spec_func](k, self.wind_U, self.wind_fetch)
-        #self.spec_interpolator = interpolate.InterpolatedUnivariateSpline(k, spectrum, k=1)
-        self.spec_interpolator = interpolate.interp1d(k, spectrum,
-                                                      bounds_error=False,
-                                                      fill_value=1)
+        self._kudry = (kudry_bragg_spectrum(float(wind_U), float(wind_fetch))
+                       if sw_spec_func == KUDRY_STEREOID else None)
+        if self._kudry is None:
+            k = np.arange(1, 2*k0, 0.1)
+            spectrum = self.interpolator = spec.models[sw_spec_func](k, wind_U, wind_fetch)
+            self.spec_interpolator = interpolate.interp1d(k, spectrum, bounds_error=False, fill_value=1)
         self.numba = numba
 
         if (self.sw_dir_func == 'none') and (self.sw_spec_func == 'elfouhaily'):
@@ -112,6 +109,14 @@ class RCSRomeiser97():
             print("RCS LUT computed")
             self.use_lut = True
 
+
+    def _bragg_spectrum(self, wavenumber, direction):
+        if self._kudry is not None:
+            return self._kudry.directional(wavenumber, direction)
+        k = np.array([wavenumber, wavenumber])
+        spectrum = self.spec_interpolator(wavenumber)
+        return (spectrum / k *
+                spread.models[self.sw_dir_func](k, direction, self.wind_U, self.wind_fetch))
 
     def rcs(self, az_angle, diffx, diffy):
         """ Returns RCS map of a surface given its geometry
@@ -219,21 +224,9 @@ class RCSRomeiser97():
         k_b = np.where(k_b > (2 * self.k0), 0, k_b)
         phi_b = az_angle + np.arctan((cos_inc_anglep * np.sin(-s_t)) / np.sin(self.inc_angle - s_p))
 
-        # Calculate folded spectrum
-        k_inp = np.array([k_b, k_b])
-
-        theta_inp = np.array([phi_b, phi_b + np.pi]) - self.wind_dir
-        theta_inp = np.angle(np.exp(1j * theta_inp))
-        #if self.sw_spec_func == 'romeiser97':
-        spectrum_1D = self.spec_interpolator(k_b.flatten()).reshape((1,) +
-                                                                    k_b.shape)
-        #else:
-        #    spectrum = spec.models[self.sw_spec_func](k_inp, self.U_10, self.fetch)
-
-        spectrum = (spectrum_1D / k_inp *
-                    spread.models[self.sw_dir_func](k_inp, theta_inp,
-                                                    self.wind_U,
-                                                    self.wind_fetch))
+        # Retain the two progressive Bragg directions for Doppler.
+        theta_inp = np.angle(np.exp(1j * (np.array([phi_b, phi_b + np.pi]) - self.wind_dir)))
+        spectrum = self._bragg_spectrum(k_b, theta_inp)
 
         # Calculate RCS & Filter result
         # tan_inc_angle_md = np.tan(self.inc_angle - self.d/2.)
@@ -365,19 +358,7 @@ class RCSRomeiser97():
         else:
             inc_angle_ = self.inc_angle
         k_b, theta_inp, T_hh, T_vv, bad_ones = self._rcs_numba(inc_angle_, az_angle_, diffx, diffy, self.k0, self.pol, self.wind_dir, self.d)
-        # Calculate folded spectrum
-        k_inp = np.array([k_b, k_b])
-        # TODO: thw interpolation is taking about 20% of the time of the function, this can go faster
-        spectrum_1D = self.spec_interpolator(k_b.flatten()).reshape((1,) +
-                                                                    k_b.shape)
-        # spectrum_1D = 1
-        #else:
-        #    spectrum = spec.models[self.sw_spec_func](k_inp, self.U_10, self.fetch)
-
-        spectrum = (spectrum_1D / k_inp *
-                    spread.models[self.sw_dir_func](k_inp, theta_inp,
-                                                    self.wind_U,
-                                                    self.wind_fetch))
+        spectrum = self._bragg_spectrum(k_b, theta_inp)
 
         # Calculate RCS & Filter result
         # tan_inc_angle_md = np.tan(self.inc_angle - self.d/2.)
