@@ -1,14 +1,24 @@
 
 import numpy as np
 from scipy import interpolate
+from scipy.ndimage import gaussian_filter1d
+from scipy.special import roots_hermitenorm
 
 from oceansar import spec
 from oceansar import spread
 from oceansar.spec.kudry_stereoid import KUDRY_STEREOID, kudry_bragg_spectrum
+from oceansar.nrcs.unresolved_tilt import (
+    RIM_TILT_CUTOFF_RATIO, projected_slope_rms, unresolved_slope_covariance,
+)
 
 from oceansar import constants as const
 import numexpr as ne
 from numba import njit
+
+
+_TILT_NODES, _TILT_WEIGHTS = roots_hermitenorm(21)
+_TILT_WEIGHTS /= np.sqrt(2*np.pi)
+
 
 class RCSRomeiser97():
     """ Bragg scattering model (R. Romeiser '97)
@@ -27,19 +37,22 @@ class RCSRomeiser97():
         :param wind_fetch: Wind fetch
         :param sw_spec_func: Omnidirectional spectrum function
         :param sw_spread_func: Spreading function
-        :param d: Filter threshold (Kd = Kb/d)
+        :param d: Existing dimensionless Bragg/specular filter threshold
         :param numba: use to fly with numba defaults to True
         :param rmss_x: RMS slope in x direction
         :param rmss_y: RMS slope in y direction
         :params az_span: range of a azimuth angles (ground projected) for LUT
-        :param_use_lut: True (defaut when we generate a LUT to speed up things)
+        :param use_lut: Precompute a lookup table to accelerate evaluation
+        :param unresolved_tilt: Average Bragg power over unresolved along-look slopes
+        :param surface_cutoff_wl: Optional wavelength cutoff of the resolved surface
 
     """
 
     def __init__(self, k0, inc_angle, pol, dx, dy,
                  wind_U, wind_dir, wind_fetch,
                  sw_spec_func, sw_spread_func, d, numba=True,
-                 rmss_x=0.1, rmss_y=0.1, az_span=np.radians(1), use_lut=True):
+                 rmss_x=0.1, rmss_y=0.1, az_span=np.radians(1), use_lut=True, *,
+                 unresolved_tilt=False, surface_cutoff_wl=None):
 
         # Save parameters
         self.wind_U = wind_U
@@ -64,10 +77,25 @@ class RCSRomeiser97():
 
         if (self.sw_dir_func == 'none') and (self.sw_spec_func == 'elfouhaily'):
             raise Exception('Elfouhaily spectrum requires a direction function')
+        self.unresolved_tilt = bool(unresolved_tilt)
+        self.tilt_cutoff_wavenumber = RIM_TILT_CUTOFF_RATIO*k0
+        self._tilt_covariance = None
+        if self.unresolved_tilt:
+            covariance = unresolved_slope_covariance(
+                self._tilt_spectrum, dx, dy, self.tilt_cutoff_wavenumber, surface_cutoff_wl)
+            if np.any(covariance):
+                self._tilt_covariance = covariance
+
         self.use_lut = False
         if use_lut:
             lut_slope_step = 0.0025 # hard coded for now
             lut_Nsigma = 5
+            if self._tilt_covariance is not None:
+                # Bound the rotated resolved slopes over the LUT azimuth span.
+                azimuth = az_span/2 + np.radians(.05)
+                original_x, original_y = rmss_x, rmss_y
+                rmss_x = original_x + min(1., abs(azimuth))*original_y
+                rmss_y = original_y + min(1., abs(azimuth))*original_x
             lut_N_Diffx =  int(np.max([rmss_x,0.01]) * lut_Nsigma*2 / lut_slope_step)
             lut_N_Diffy =  int(np.max([rmss_y,0.01]) * lut_Nsigma*2 / lut_slope_step)
             self.lut_Diffx = (-lut_Nsigma * np.max([rmss_x,0.01]) + np.arange(lut_N_Diffx) * lut_slope_step)[np.newaxis,np.newaxis,:]
@@ -90,25 +118,62 @@ class RCSRomeiser97():
             else:
                 self.lut_inc_weight = 0.
 
-            lut_shape = (int(az_span/lut_az_step)+3,
-                         lut_N_Diffy, lut_N_Diffx)
-            lut_az = self.lut_az + np.zeros(lut_shape)
-            lut_diffx = self.lut_Diffx + np.zeros(lut_shape)
-            lut_diffy = self.lut_Diffy + np.zeros(lut_shape)
-
             self.inc_angle = np.float64(self.lut_inc_min)
-            self.lut_rcs_min = self.rcs_numba(lut_az, lut_diffx,
-                                              lut_diffy)
+            self.lut_rcs_min = self._build_lut(lut_slope_step)
             if self.lut_inc_max > self.lut_inc_min:
                 self.inc_angle = np.float64(self.lut_inc_max)
-                self.lut_rcs_max = self.rcs_numba(lut_az, lut_diffx,
-                                                  lut_diffy)
+                self.lut_rcs_max = self._build_lut(lut_slope_step)
             else:
                 self.lut_rcs_max = self.lut_rcs_min
             self.inc_angle = inc_tmp
             print("RCS LUT computed")
             self.use_lut = True
 
+    def _tilt_spectrum(self, wavenumber, azimuth):
+        relative_azimuth = (azimuth - self.wind_dir + np.pi) % (2*np.pi) - np.pi
+        if self._kudry is not None:
+            return self._kudry.directional(wavenumber, relative_azimuth)
+        radial = spec.models[self.sw_spec_func](wavenumber, self.wind_U, self.wind_fetch)
+        angular = spread.models[self.sw_dir_func](
+            wavenumber, relative_azimuth, self.wind_U, self.wind_fetch)
+        return radial*angular/wavenumber
+
+    def tilt_metadata(self):
+        """Store the configured tilt model and its scene-coordinate covariance."""
+        metadata = {'bragg_unresolved_tilt': int(self.unresolved_tilt)}
+        if self.unresolved_tilt:
+            covariance = np.zeros((2, 2)) if self._tilt_covariance is None else self._tilt_covariance
+            metadata.update(bragg_tilt_cutoff_rad_m=float(self.tilt_cutoff_wavenumber),
+                            bragg_unresolved_mss_x=float(covariance[0, 0]),
+                            bragg_unresolved_mss_y=float(covariance[1, 1]),
+                            bragg_unresolved_slope_cov_xy=float(covariance[0, 1]))
+        return metadata
+
+    def _build_lut(self, step):
+        if self._tilt_covariance is None:
+            az, diffx, diffy = np.broadcast_arrays(self.lut_az, self.lut_Diffx, self.lut_Diffy)
+            return self.rcs_numba(az, diffx, diffy)
+
+        azimuths = self.lut_az[:, 0, 0]
+        parallel = self.lut_Diffx[0]
+        transverse = self.lut_Diffy[0]
+        nx, ny = parallel.size, transverse.size
+        tables = tuple(np.empty((2, azimuths.size, ny, nx)) for _ in range(2 if self.pol == 'DP' else 1))
+        # Work one azimuth at a time. Extra parallel slopes supply the
+        # Gaussian tails at the edge of the range of resolved slopes.
+        for index, az in enumerate(azimuths):
+            cos_az, sin_az = np.cos(az), np.sin(az)
+            sigma_cells = projected_slope_rms(self._tilt_covariance, az)/step
+            pad = int(np.ceil(5*sigma_cells))
+            p = parallel[0, 0] + np.arange(-pad, nx + pad)[None, :]*step
+            diffx = cos_az*p - sin_az*transverse
+            diffy = sin_az*p + cos_az*transverse
+            powers = self.rcs_numba(az, diffx, diffy)
+            for table, field in zip(tables, powers if self.pol == 'DP' else (powers,)):
+                if pad:
+                    field = gaussian_filter1d(field, sigma_cells, axis=-1, truncate=5.)
+                table[:, index] = field[..., pad:pad+nx]
+        return tables if self.pol == 'DP' else tables[0]
 
     def _bragg_spectrum(self, wavenumber, direction):
         if self._kudry is not None:
@@ -127,10 +192,24 @@ class RCSRomeiser97():
         """
         if self.use_lut:
             return self.rcs_lut(az_angle, diffx, diffy)
-        elif self.numba:
-            return self.rcs_numba(az_angle, diffx, diffy)
-        else:
-            return self.rcs_classic(az_angle, diffx, diffy)
+        evaluate = self.rcs_numba if self.numba else self.rcs_classic
+        if self._tilt_covariance is None:
+            return evaluate(az_angle, diffx, diffy)
+
+        # The direct backend uses the same Gaussian expectation in slope
+        # coordinates, evaluated with normal quadrature instead of a LUT.
+        sigma = projected_slope_rms(self._tilt_covariance, az_angle)
+        delta_x, delta_y = sigma*np.cos(az_angle), sigma*np.sin(az_angle)
+        total = None
+        for offset, weight in zip(_TILT_NODES, _TILT_WEIGHTS):
+            powers = evaluate(az_angle, diffx + offset*delta_x, diffy + offset*delta_y)
+            fields = powers if self.pol == 'DP' else (powers,)
+            if total is None:
+                total = [weight*field for field in fields]
+            else:
+                for accumulator, field in zip(total, fields):
+                    accumulator += weight*field
+        return tuple(total) if self.pol == 'DP' else total[0]
 
     def rcs_lut(self, az_angle, diffx, diffy):
         """ Returns RCS map of a surface given its geometry
@@ -139,6 +218,9 @@ class RCSRomeiser97():
             :param diffx: Surface X slope
             :param diffy: Surface Y slope
         """
+        if self._tilt_covariance is not None:
+            cos_az, sin_az = np.cos(az_angle), np.sin(az_angle)
+            diffx, diffy = cos_az*diffx + sin_az*diffy, -sin_az*diffx + cos_az*diffy
         az_ind = (np.round((az_angle - self.lut_az.min()) / (self.lut_az[1,0,0] - self.lut_az[0,0,0]))).astype(int)
         diffy_ind = (np.round((diffy - self.lut_Diffy[0,0,0])/(self.lut_Diffy[0,1,0]- self.lut_Diffy[0,0,0]))).astype(int)
         diffx_ind = (np.round((diffx - self.lut_Diffx[0,0,0])/(self.lut_Diffx[0,0,1]- self.lut_Diffx[0,0,0]))).astype(int)

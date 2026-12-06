@@ -98,7 +98,9 @@ class RadarSurface:
                 self.k0, np.array([[self.inc_angle]]), 'DP' if self.pol == 'dp' else self.pol,
                 surface.dx, surface.dy, surface.wind_U_eff, surface.wind_dir_eff,
                 surface.wind_fetch, srg.scat_bragg_spec, srg.scat_bragg_spread,
-                srg.scat_bragg_d, use_lut=False)
+                srg.scat_bragg_d, use_lut=False,
+                unresolved_tilt=getattr(srg, 'bragg_unresolved_tilt', False),
+                surface_cutoff_wl=self.cfg.ocean.cutoff_wl)
         if srg.scat_spec_enable:
             if self.specular_mode == 'kodis':
                 self.specular = nrcs.RCSKodis(self.inc_angle, self.k0, surface.dx, surface.dy)
@@ -298,6 +300,13 @@ class RadarSurface:
                    'short_wave_spreading': self.bragg.sw_dir_func if self.bragg is not None else 'off',
                    'choppy_waves': int(self.surface.choppy_enable),
                    'doppler_convention': 'negative for increasing propagation range'})
+        if self.bragg is not None:
+            metadata = self.bragg.tilt_metadata()
+            for name in ('bragg_unresolved_mss_x', 'bragg_unresolved_mss_y',
+                         'bragg_unresolved_slope_cov_xy'):
+                if name in metadata:
+                    result[name] = metadata.pop(name)
+            result.attrs.update(metadata)
         if wind_relative:
             result = result.assign_coords(look_azimuth=('azimuth', look_azimuths))
             result.azimuth.attrs.update(units='degree', long_name='Look relative to wind-from direction (0 upwind)')

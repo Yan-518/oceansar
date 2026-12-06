@@ -225,6 +225,56 @@ respectively. CDOP's upwind–downwind pair has a total even component of
 3.19 Hz. Rotating the Bragg modulation off the crest increases the even
 response in this case, and the change is small relative to CDOP's asymmetry.
 
+Tilt from waves below the surface grid resolution
+-------------------------------------------------
+
+Set ``bragg_unresolved_tilt=True`` in ``[srg]`` or in the GMF notebook
+to include slopes from waves that the surface grid cannot represent. The
+closure assumes independent, zero-mean Gaussian slopes within the
+unresolved part of the tilt band. Its upper wavenumber is :math:`k_0/4`,
+following the monostatic RIM limit. At 5.4 GHz this corresponds to a
+wavelength of 22.2 cm. The lower bound is the edge of the resolved Fourier
+rectangle. A configured surface wavelength cutoff further restricts that
+rectangle. For unequal :math:`\Delta x` and :math:`\Delta y`, the missing
+band therefore depends on wave azimuth.
+
+The direction-dependent slope variance comes from the chosen Bragg wave
+spectrum and its spreading. Given Cartesian elevation density
+:math:`S(\mathbf k)`, the unresolved covariance and its projection onto the
+horizontal look direction :math:`\hat{\boldsymbol\ell}` are
+
+.. math::
+
+   C_{ij}=\int_{\mathrm{unresolved},\,k < k_0/4} k_i k_j S(\mathbf k)\,d^2\mathbf k,
+   \qquad m_u = \hat{\boldsymbol\ell}^{\mathsf T}C\hat{\boldsymbol\ell}.
+
+Each Bragg power at resolved along-look slope :math:`s` is averaged over
+a normal slope increment of variance :math:`m_u`. The resolved transverse
+slope is held fixed. The SAR lookup precomputes this expectation by
+Gaussian convolution in the parallel slope coordinate, with extra samples
+for the Gaussian tails. The direct evaluator uses Gaussian quadrature.
+Both evaluate each travelling Bragg branch and polarization separately,
+then apply the existing resolved-wave hMTF. Raw data and numerical GMFs
+record the tilt cutoff and the unresolved slope covariance.
+
+For the 2 m C-band VV comparison above, the correction increases the
+azimuth-mean NRCS by 1.22 dB for Elfouhaily, 1.92 dB for Kudryavtsev, and
+0.60 dB for Romeiser with Elfouhaily spreading. The resulting azimuth RMSE
+against CMOD5.N is 1.58, 3.55 and 0.33 dB, respectively. Relative to
+CMOD5.N the crosswind deficit remains 2.08 dB for Elfouhaily and 6.14 dB
+for Kudryavtsev. The latter is within 0.55 dB at the upwind and downwind
+looks. CDOP RMSE falls from 5.30 to 4.27 Hz for Elfouhaily and from 5.33
+to 4.30 Hz for Kudryavtsev, through the change in the power weights of
+resolved orbital motions and the two Bragg branches.
+
+The Kudryavtsev short-wave spectrum already includes the generation of
+roughness by longer breaking waves. Direct radar returns from breaking
+fronts are a separate contribution in RIM. Their power can matter even
+at crosswind, where the signed projections of their velocities partly
+cancel. A separate direct return would require both a power model and a
+Doppler model for the breaking fronts.
+
+
 Optional Kudryavtsev Bragg spectrum
 -----------------------------------
 

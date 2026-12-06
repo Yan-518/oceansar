@@ -233,25 +233,16 @@ class OceanSurface(object):
                                                               self.wind_fetch)
 
             self.wave_dirspec = (self.kinv) * wave_spec * wave_spread
-        # PLD May 2025
-        self.rmss_x = np.sqrt(np.sum(self.wave_dirspec * self.kx**2 * self.kx_res*ky_res))
-        self.rmss_y = np.sqrt(np.sum(self.wave_dirspec * self.ky**2 * self.kx_res*ky_res))
-        print("rmssx: %f; rmssy %f" % (self.rmss_x,  self.rmss_y))
-        # Filter if cutoff is imposed
-        if cutoff_wl and (cutoff_wl != 'auto'):
-            kco_x = 2.*np.pi/cutoff_wl
-            kco_y = 2.*np.pi/cutoff_wl
-
-            if (kco_x > np.pi/self.dx) or (kco_y > np.pi/self.dy):
+        # Apply the resolved Fourier rectangle in native FFT order.
+        if cutoff_wl and cutoff_wl != 'auto':
+            cutoff_k = 2*np.pi/cutoff_wl
+            if cutoff_k > min(kmax_x, kmax_y):
                 raise ValueError('Cutoff wavelength is too small for the specified grid resolution')
+            self.wave_dirspec *= ((np.abs(self.kx) <= cutoff_k) & (np.abs(self.ky) <= cutoff_k))
 
-            k_f = np.zeros([self.Ny, self.Nx], dtype=np.float32)
-            ky_sample = np.ceil((self.Ny/2)*kco_y/kmax_y)
-            kx_sample = np.ceil((self.Nx/2)*kco_x/kmax_x)
-            k_f[(k_f.shape[0]/2 - ky_sample):(k_f.shape[0]/2 + ky_sample),
-                (k_f.shape[1]/2 - kx_sample):(k_f.shape[1]/2 + kx_sample)] = 1.
-
-            self.wave_dirspec *= sp.fft.fftshift(k_f)
+        self.rmss_x = np.sqrt(np.sum(self.wave_dirspec * self.kx**2 * kx_res*ky_res))
+        self.rmss_y = np.sqrt(np.sum(self.wave_dirspec * self.ky**2 * kx_res*ky_res))
+        print("rmssx: %f; rmssy %f" % (self.rmss_x, self.rmss_y))
 
         # Complex Gaussian to randomize spectrum coefficients
         random_cg = (1./np.sqrt(2) * (rng.normal(0., 1., size=[self.Ny, self.Nx]) +

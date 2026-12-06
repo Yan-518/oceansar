@@ -559,7 +559,9 @@ def sar_raw_standard(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
                                           rmss_x=surface.rmss_x,
                                           rmss_y=surface.rmss_y, 
                                           az_span=az_span,
-                                          use_lut=use_lut)
+                                          use_lut=use_lut,
+                                          unresolved_tilt=getattr(cfg.srg, 'bragg_unresolved_tilt', False),
+                                          surface_cutoff_wl=cfg.ocean.cutoff_wl)
         else:
             raise NotImplementedError('RCS model %s for Bragg scattering not implemented' % scat_bragg_model)
 
@@ -995,6 +997,7 @@ def sar_raw_standard(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
     if scat_bragg_enable:
         raw_file.__file__.bragg_short_wave_spectrum = rcs_bragg.sw_spec_func
         raw_file.__file__.bragg_short_wave_spreading = rcs_bragg.sw_dir_func
+        raw_file.__file__.setncatts(rcs_bragg.tilt_metadata())
     metadata.write_sampling(raw_file.__file__, prf, prf)
     labels = ['hh', 'vv'] if str(pol).lower() == 'dp' else [str(pol).lower()]
     metadata.write_geometry(raw_file.__file__, cfg, labels, surface=surface)
