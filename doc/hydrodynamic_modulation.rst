@@ -267,6 +267,15 @@ looks. CDOP RMSE falls from 5.30 to 4.27 Hz for Elfouhaily and from 5.33
 to 4.30 Hz for Kudryavtsev, through the change in the power weights of
 resolved orbital motions and the two Bragg branches.
 
+In the same C-band case, the four paired surface realizations were also
+compared across grids with the correction enabled. Within 20° of the range
+axis, the RMS NRCS difference between 2 × 2 m and 1 × 1 m fell from 0.24 to
+0.08 dB for Elfouhaily and from 0.26 to 0.16 dB for Romeiser with Elfouhaily
+spreading. The corresponding Doppler difference with tilt was about 1.3 Hz
+for both spectra. The Romeiser 1 × 2 m grid, with 1 m in ground range,
+retained agreement with the 1 × 1 m grid to 0.01 dB and 0.34 Hz in this
+sector. These are differences between ensemble GMFs from the same scene.
+
 The Kudryavtsev short-wave spectrum already includes the generation of
 roughness by longer breaking waves. Direct radar returns from breaking
 fronts are a separate contribution in RIM. Their power can matter even
