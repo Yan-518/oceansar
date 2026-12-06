@@ -250,12 +250,13 @@ class RadarSurface:
         return GMF(self.wind_u, grid.azimuth.values, grid.incidence.values,
                    *(field(name) for name in GMF._fields[3:]))
 
-    def gmf_dataset(self, inc_deg, naz=12):
-        """Generate labelled NRCS, Doppler, and diagnostics for one sea realization."""
+    def gmf_dataset(self, inc_deg, naz=12, *, wind_relative=False):
+        """Generate one sea realization's GMFs, optionally using 0° upwind."""
         incs = np.atleast_1d(np.asarray(inc_deg, dtype=float))
         if int(naz) != naz or naz < 1 or incs.ndim != 1 or not incs.size:
             raise ValueError('Supply one or more incidence angles and a positive azimuth count')
         azs = np.arange(naz)*360./naz
+        look_azimuths = (azs + np.rad2deg(self.wind_dir) + 180.) % 360. if wind_relative else azs
         shape = (incs.size, azs.size)
         per_pol = {
             'nrcs': 'NRCS_', 'doppler_hz': 'doppler_hz_', 'orbital_range_rate': 'v_r_w',
@@ -268,7 +269,7 @@ class RadarSurface:
         overall_arrays = {name: np.empty(shape) for name in overall}
         for i, inc in enumerate(incs):
             self.set_inc(inc)
-            for j, az in enumerate(azs):
+            for j, az in enumerate(look_azimuths):
                 sample = self._observe(az)
                 for name, prefix in per_pol.items():
                     for p, pol in enumerate(('hh', 'vv')):
@@ -283,11 +284,15 @@ class RadarSurface:
              **{name: (dims, values) for name, values in overall_arrays.items()}},
             coords={'incidence': incs, 'azimuth': azs, 'polarization': ['hh', 'vv']},
             attrs={'wind_direction_deg': float(np.rad2deg(self.wind_dir)), 'carrier_frequency_hz': self.f0,
+                   'azimuth_reference': 'wind_from' if wind_relative else 'scene_x',
                    'time_samples': self.ntimes, 'time_step_s': self.t_step,
                    'scene_size_m': [float(self.surface.Lx), float(self.surface.Ly)],
                    'grid_spacing_m': [float(self.surface.dx), float(self.surface.dy)],
                    'short_wave_spectrum': self.cfg.srg.scat_bragg_spec,
                    'doppler_convention': 'negative for increasing propagation range'})
+        if wind_relative:
+            result = result.assign_coords(look_azimuth=('azimuth', look_azimuths))
+            result.azimuth.attrs.update(units='degree', long_name='Look relative to wind-from direction (0 upwind)')
         result.doppler_hz.attrs.update(units='Hz', long_name='Power-weighted Doppler including Bragg propagation')
         result.nrcs.attrs.update(units='m2/m2', long_name='Mean normalized radar cross section in linear power')
         result.clipped_fraction.attrs.update(units='1', long_name='Fraction of facets with modulation at or below -1')
@@ -295,7 +300,7 @@ class RadarSurface:
 
 
 def compare_hmtf_gmfs(cfg_file, *, winds, incidences, seeds, naz=12, winddir=0.,
-                      scene_size=(1024., 1024.), grid_spacing=4., ntimes=2, t_step=.005):
+                      scene_size=(1024., 1024.), grid_spacing=4., ntimes=2, t_step=.005, wind_relative=False):
     """Run off, legacy and straining GMFs with paired ocean seeds per wind speed."""
     cfg = cfg_file if isinstance(cfg_file, ocs_io.ConfigFile) else ocs_io.ConfigFile(cfg_file)
     winds, seeds = list(winds), list(seeds)
@@ -305,7 +310,7 @@ def compare_hmtf_gmfs(cfg_file, *, winds, incidences, seeds, naz=12, winddir=0.,
     def case(wind, seed, model):
         radar = RadarSurface(cfg, U10=wind, winddir=winddir, seed=seed, hmtf_model=model,
                              scene_size=scene_size, grid_spacing=grid_spacing, ntimes=ntimes, t_step=t_step)
-        return radar.gmf_dataset(incidences, naz).expand_dims(hmtf_model=[model])
+        return radar.gmf_dataset(incidences, naz, wind_relative=wind_relative).expand_dims(hmtf_model=[model])
 
     result = xr.concat(
         [xr.concat(
@@ -322,11 +327,14 @@ def compare_hmtf_gmfs(cfg_file, *, winds, incidences, seeds, naz=12, winddir=0.,
     return result
 
 
-def plot_hmtf_gmfs(gmf, *, wind, incidence, polarization='vv'):
+def plot_hmtf_gmfs(gmf, *, wind, incidence, polarization='vv', reference=None):
     """Plot ensemble curves and paired differences from the no-modulation case."""
     from matplotlib import pyplot as plt
 
     view = gmf.sel(wind_speed=wind, incidence=incidence, polarization=polarization)
+    if reference is not None:
+        reference = reference.sel(wind_speed=wind, incidence=incidence, polarization=polarization,
+                                  azimuth=view.azimuth, drop=True)
     figure, axes = plt.subplots(2, 2, sharex=True, layout='constrained', figsize=(11, 6))
     azimuth = np.r_[view.azimuth.values, 360.]
 
@@ -352,6 +360,13 @@ def plot_hmtf_gmfs(gmf, *, wind, incidence, polarization='vv'):
                 if change.sizes['seed'] > 1:
                     delta.fill_between(azimuth, close_circle(center-spread), close_circle(center+spread),
                                        color=line.get_color(), alpha=.15)
+        if reference is not None and name in reference:
+            values = reference[name].values
+            if name == 'nrcs':
+                values = 10*np.log10(values)
+            if np.isfinite(values).any():
+                absolute.plot(azimuth, close_circle(values), color='.15', linewidth=1.5,
+                              label=reference[name].attrs['reference_model'])
         absolute.set_ylabel(label)
         delta.set_ylabel(f'Change in {label}')
         delta.axhline(0., color='0.5', linewidth=.7)
@@ -361,9 +376,12 @@ def plot_hmtf_gmfs(gmf, *, wind, incidence, polarization='vv'):
             axis.grid(alpha=.25)
     axes[0, 0].set_title('Ensemble curves')
     axes[0, 1].set_title('Paired change from off (±1 seed standard deviation)')
-    axes[0, 0].legend()
+    for axis in axes[:, 0]:
+        axis.legend()
+    azimuth_label = ('Wind-relative look [deg] · 0 upwind, 180 downwind'
+                     if gmf.attrs.get('azimuth_reference') == 'wind_from' else 'Look azimuth [deg]')
     for axis in axes[-1, :]:
-        axis.set_xlabel('Look azimuth [deg]')
+        axis.set_xlabel(azimuth_label)
     figure.suptitle(f'{polarization.upper()} · {wind:g} m/s wind · {incidence:g}° incidence')
     return figure
 

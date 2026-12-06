@@ -125,6 +125,50 @@ orbital straining. These are numerical GMFs for the specified surface and
 scattering model. Observational calibration of the relaxation and longer
 sea states remains open.
 
+
+C-band comparison with CMOD5.N and CDOP
+---------------------------------------
+
+The C-band notebook uses ``par/sim_example.cfg`` at 5.4 GHz, with
+30° incidence, 5 m/s wind, the configured oblique directional swell,
+a 1.024 km square at 2 m spacing, four paired seeds, and 24 look
+directions. The wind-only control removes the directional swell and
+keeps the other settings. The wind-relative angle uses 0° upwind and
+180° downwind. CMOD5.N is used for VV NRCS at neutral-equivalent 10 m wind.
+CDOP uses its native ASAR Doppler convention and Hz. Both reference
+implementations are read from stereoid revision ``85591b5``.
+
+For VV with the configured swell, CMOD5.N gives −13.02 dB upwind and
+−13.28 dB downwind, compared with −15.60 dB and −15.61 dB with orbital
+straining. The mean dB difference across look azimuth is −2.73 dB.
+CDOP gives +21.12 Hz upwind and −14.74 Hz downwind. The orbital-straining
+GMF gives +10.90 Hz and −10.82 Hz. These model differences are larger
+than the changes from switching on either hydrodynamic transfer.
+
+To isolate the contribution of the transfer, define
+:math:`d(\phi)=f_D^{\mathrm{hMTF}}(\phi)-f_D^{\mathrm{off}}(\phi)`
+for each seed, then compare
+:math:`[d(\phi)\pm d(\phi+180^\circ)]/2`. The table gives the ensemble
+changes for orbital straining, and the maximum absolute even and odd
+components across the VV azimuth sweep.
+
+==================  ==============  ================  ================  ================
+Sea state           Upwind (Hz)     Downwind (Hz)     Peak even (Hz)    Peak odd (Hz)
+==================  ==============  ================  ================  ================
+Configured swell    +0.1844         −0.1815           0.0021            0.2064
+Wind only           +0.1723         −0.1710           0.0009            0.1717
+==================  ==============  ================  ================  ================
+
+The crest-centred transfer enhances long-wave crest power for both look
+directions. The horizontal velocity projection reverses sign, giving
+the dominant odd contribution to signed Doppler. The vertical projection
+keeps its sign and can contribute an even term when the transfer has a
+quadrature component. The scattering weights and the finite sea
+realizations also affect the symmetry. At the two crosswind looks the
+configured swell changes Doppler by about ±0.09 Hz, compared with less
+than 0.001 Hz in the wind-only control.
+
+
 References
 ----------
 
@@ -139,3 +183,8 @@ References
 * Elfouhaily, Chapron, Katsaros and Vandemark (1997), A unified directional
   spectrum for long and short wind-driven waves.
   `Directional spectrum <https://doi.org/10.1029/97JC00467>`_.
+* Hersbach (2008), CMOD5.N, a C-band geophysical model function for
+  equivalent neutral wind. `ECMWF technical memorandum
+  <https://www.ecmwf.int/en/elibrary/74795-cmod5n-c-band-geophysical-model-function-equivalent-neutral-wind>`_.
+* Mouche et al. (2012), On the Use of Doppler Shift for Sea Surface Wind
+  Retrieval From SAR. `CDOP <https://doi.org/10.1109/TGRS.2011.2174998>`_.
