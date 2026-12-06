@@ -83,6 +83,7 @@ class PeriodicSceneTests(unittest.TestCase):
             cfg.ocean.Lx, cfg.ocean.Ly = 256., 704.
             cfg.ocean.dx = cfg.ocean.dy = 8.
             cfg.ocean.opt_res = False
+            cfg.ocean.plot_diagnostics = True
             cfg.ocean.frozen_ocean = False
             cfg.ocean.swell_enable = True
             cfg.ocean.swell_wl = 83.
@@ -92,6 +93,7 @@ class PeriodicSceneTests(unittest.TestCase):
             cfg.ocean.periodic_azimuth_length = 352.
             cfg.srg.factorize = True
             cfg.srg.scat_bragg_enable = cfg.srg.scat_spec_enable = True
+            cfg.srg.hmtf_model = 'orbital_straining'
             cfg.srg.scat_spec_mode = 'kodis'
             cfg.srg.factorize_blocks_per_chunk = 2
             config = root/'cfg.cfg'
@@ -122,11 +124,15 @@ class PeriodicSceneTests(unittest.TestCase):
             self.assertRegex(progress, r'SAR raw echoes:\s+50\.0%[^\r\n]*region 2/2 · range references')
             self.assertRegex(progress, r'SAR raw echoes:\s+100\.0%[^\r\n]*region 2/2 · reconstruct and add')
             self.assertNotIn('it/s', progress)
+            for name in ('ocean_fields.png', 'ocean_transects.png'):
+                self.assertTrue((root/'ocean_plots'/name).is_file())
             with Dataset(root/'regional.nc') as actual, Dataset(root/'one_region.nc') as reference:
                 for name in ('raw_data_r', 'raw_data_i', 'cal_factor', 'sr_pt', 'az0'):
                     np.testing.assert_array_equal(actual[name][:], reference[name][:], err_msg=name)
                 np.testing.assert_allclose(actual['NRCS_avg'][:], reference['NRCS_avg'][:], rtol=2e-6)
                 self.assertGreater(np.max(np.abs(actual['raw_data_r'][:])), 0.)
+                self.assertEqual(actual.hmtf_model, 'orbital_straining')
+                self.assertLess(actual.hmtf_action_slope, 0.)
                 self.assertEqual(actual.scene_azimuth_period_rows, 44)
                 # The central target is on the first boundary, at row 44.
                 self.assertEqual(actual.scene_azimuth_region_max_rows, 44)

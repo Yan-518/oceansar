@@ -15,4 +15,4 @@ This module provides routines to derive statistics using OSIRIS itself
 
 """
 
-from .radar_stats import view_surface, v_r_stats, RadarSurface
+from .radar_stats import RadarSurface, compare_hmtf_gmfs, plot_hmtf_gmfs, view_surface, v_r_stats
