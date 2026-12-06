@@ -10,6 +10,7 @@ from oceansar import spec
 from oceansar import spread
 from drama import utils
 from oceansar import constants as const
+from oceansar.surfaces.hydrodynamic import HydrodynamicModulation, TENSOR_FIELDS
 
 
 
@@ -36,7 +37,7 @@ class OceanSurface(object):
              swell_enable=False, swell_ampl=0., swell_dir=0., swell_wl=0.,
              compute=[], opt_res=True, fft_max_prime=2, choppy_enable=False,
              dirspectrum_func=None, depth=None, dir_swell_spec=None,
-             workers=4, rng=None):
+             workers=4, rng=None, *, hmtf=None):
 
         """Initialize a random ocean Fourier realization and allocate requested fields.
 
@@ -110,6 +111,9 @@ class OceanSurface(object):
         rng : NumPy-compatible random generator, optional
             Source of normal and uniform draws. None uses numpy.random.
 
+        hmtf : HydrodynamicModulation, optional
+            Transfer used when compute includes 'hMTF'. Defaults to legacy.
+
         Returns
         -------
         None
@@ -137,6 +141,7 @@ class OceanSurface(object):
         self.swell_ampl = swell_ampl
         self.swell_dir = swell_dir
         self.swell_wl = swell_wl
+        self._hmtf = HydrodynamicModulation() if hmtf is None else hmtf
         self.compute = list(compute)
         if 'Diff2' in self.compute and 'Diff' not in self.compute:
             self.compute.append('Diff')
@@ -228,25 +233,16 @@ class OceanSurface(object):
                                                               self.wind_fetch)
 
             self.wave_dirspec = (self.kinv) * wave_spec * wave_spread
-        # PLD May 2025
-        self.rmss_x = np.sqrt(np.sum(self.wave_dirspec * self.kx**2 * self.kx_res*ky_res))
-        self.rmss_y = np.sqrt(np.sum(self.wave_dirspec * self.ky**2 * self.kx_res*ky_res))
-        print("rmssx: %f; rmssy %f" % (self.rmss_x,  self.rmss_y))
-        # Filter if cutoff is imposed
-        if cutoff_wl and (cutoff_wl != 'auto'):
-            kco_x = 2.*np.pi/cutoff_wl
-            kco_y = 2.*np.pi/cutoff_wl
-
-            if (kco_x > np.pi/self.dx) or (kco_y > np.pi/self.dy):
+        # Apply the resolved Fourier rectangle in native FFT order.
+        if cutoff_wl and cutoff_wl != 'auto':
+            cutoff_k = 2*np.pi/cutoff_wl
+            if cutoff_k > min(kmax_x, kmax_y):
                 raise ValueError('Cutoff wavelength is too small for the specified grid resolution')
+            self.wave_dirspec *= ((np.abs(self.kx) <= cutoff_k) & (np.abs(self.ky) <= cutoff_k))
 
-            k_f = np.zeros([self.Ny, self.Nx], dtype=np.float32)
-            ky_sample = np.ceil((self.Ny/2)*kco_y/kmax_y)
-            kx_sample = np.ceil((self.Nx/2)*kco_x/kmax_x)
-            k_f[(k_f.shape[0]/2 - ky_sample):(k_f.shape[0]/2 + ky_sample),
-                (k_f.shape[1]/2 - kx_sample):(k_f.shape[1]/2 + kx_sample)] = 1.
-
-            self.wave_dirspec *= sp.fft.fftshift(k_f)
+        self.rmss_x = np.sqrt(np.sum(self.wave_dirspec * self.kx**2 * kx_res*ky_res))
+        self.rmss_y = np.sqrt(np.sum(self.wave_dirspec * self.ky**2 * kx_res*ky_res))
+        print("rmssx: %f; rmssy %f" % (self.rmss_x, self.rmss_y))
 
         # Complex Gaussian to randomize spectrum coefficients
         random_cg = (1./np.sqrt(2) * (rng.normal(0., 1., size=[self.Ny, self.Nx]) +
@@ -292,7 +288,7 @@ class OceanSurface(object):
         self.__allocate()
         self.initialized = True
 
-    def load(self, state_file, compute=[]):
+    def load(self, state_file, compute=(), *, hmtf=None):
 
         """Initialize this surface from saved native-complex Fourier initial conditions.
 
@@ -402,6 +398,7 @@ class OceanSurface(object):
                                                                  np.sin(self.swell_dir)*y) + self.swell_ph0))).astype(np.complex64)
 
         # Set compute, allocate memory & mark as initialized
+        self._hmtf = HydrodynamicModulation() if hmtf is None else hmtf
         self.compute = list(compute)
         if 'Diff2' in self.compute and 'Diff' not in self.compute:
             self.compute.append('Diff')
@@ -474,6 +471,23 @@ class OceanSurface(object):
 
         state.close()
 
+    def copy_fourier_modes_from(self, source):
+        """Use the same resolved Fourier modes as a finer realization of this scene.
+
+        The wave coefficients include any directional swell. Independently
+        synthesized monochromatic swell retains its own phase.
+        """
+        if (not self.initialized or not source.initialized or
+                (self.Lx, self.Ly) != (source.Lx, source.Ly) or
+                self.Nx > source.Nx or self.Ny > source.Ny):
+            raise ValueError('Matching Fourier modes requires equal scene sizes and a finer source grid')
+        rows = np.rint(np.fft.fftfreq(self.Ny)*self.Ny).astype(int) % source.Ny
+        columns = np.rint(np.fft.fftfreq(self.Nx)*self.Nx).astype(int) % source.Nx
+        scale = (self.Nx*self.Ny)/(source.Nx*source.Ny)
+        self.wave_coefs[:] = scale*source.wave_coefs[np.ix_(rows, columns)]
+        self._wave_coefs_neg_conj[:] = self.wave_coefs[
+            np.ix_(self._neg_y, self._neg_rfft_x)].conj()
+
     def __allocate(self):
         """ Allocates surface properties arrays
             so contiguous memory is ensured (needed by Balancer)
@@ -521,20 +535,14 @@ class OceanSurface(object):
             self._neg_ky2 = -(self.ky*self.ky)
         if 'Diff2' in self.compute:
             self._neg_kxky = -(self.kx*self.ky)
-        if 'hMTF' in self.compute:
-            k_max = np.float32(2.*np.pi/20.)
-            mu = np.float32(0.04/16.)
-            dlnS_dlnk = np.float32(-3.)
-            Vg_c = np.float32(0.5)
-            M_h = (1j*self.k*self.omega*(self.omega + 1j*mu)
-                   / (self.omega**2 + mu**2)
-                   * (dlnS_dlnk - Vg_c)).astype(np.complex64)
-            M_h[self.k > k_max] = 0.
-            self._hmtf_pos = M_h[:, :self.Nx//2 + 1].copy()
-            self._hmtf_pos_conj = np.conj(self._hmtf_pos)
-            self._wave_hmtf_phased = np.empty(
-                half_shape, dtype=np.complex64
-            )
+        if 'hMTF' in self.compute and self._hmtf.fields:
+            self._hmtf_pos = self._hmtf.transfer(
+                self.k[:, :half_shape[1]], self._omega_pos)
+            self._hmtf_pos_conj = self._hmtf_pos.conj()
+            self._wave_hmtf_phased = np.empty(half_shape, dtype=np.complex64)
+            if self._hmtf.model == 'orbital_straining':
+                self._hmtf_directions = tuple(
+                    direction[:, :half_shape[1]] for direction in (self.kxn, self.kyn))
 
         if 'D' in self.compute:
             self.Dx = np.empty([self.Ny, self.Nx], dtype=np.float32)
@@ -556,7 +564,8 @@ class OceanSurface(object):
             self.Ay = np.empty([self.Ny, self.Nx], dtype=np.float32)
             self.Az = np.empty([self.Ny, self.Nx], dtype=np.float32)
         if 'hMTF' in self.compute:
-            self.hMTF = np.empty([self.Ny, self.Nx], dtype=np.float32)
+            for field in self._hmtf.fields:
+                setattr(self, field, np.empty((self.Ny, self.Nx), dtype=np.float32))
 
     def _ifft2_real(self, hermitian_half, multiplier=1.,
                     spectrum_neg_conj=None):
@@ -740,16 +749,50 @@ class OceanSurface(object):
                 self.Ay += np.real(1j*self.swell_ky/self.swell_k*swell_diff2_t_phased)
                 self.Az += np.real(swell_diff2_t_phased)
 
-        # HYDRODYNAMIC MTF (Bertrand Chapron, personal communication)
-        # TODO: Stefan Sauer should check this is correct.
-        # TODO: What happens with swell?
-        if 'hMTF' in self.compute:
-            np.multiply(
-                self._hmtf_pos, self._wave_phased_pos,
-                out=self._wave_hmtf_phased
-            )
-            self._wave_hmtf_phased += (
-                self._hmtf_pos_conj*self._wave_phased_neg_conj
-            )
-            self._wave_hmtf_phased *= 0.5
-            self.hMTF[:] = self._ifft2_real(self._wave_hmtf_phased)
+        if 'hMTF' in self.compute and self._hmtf.fields:
+            self._evaluate_hmtf()
+            if add_swell:
+                for field, transfer in self.hmtf_swell_transfers().items():
+                    getattr(self, field)[:] += np.real(transfer * swell_phased)
+
+    def hmtf_swell_transfers(self):
+        """Analytic swell responses, evaluated with the same transfer as Fourier modes."""
+        if self._hmtf.model != 'orbital_straining' or 'hMTF' not in self.compute:
+            return {}
+        transfer = self._hmtf.transfer(self.swell_k, self.swell_omega)
+        x, y = self.swell_kx / self.swell_k, self.swell_ky / self.swell_k
+        return dict(zip(TENSOR_FIELDS, (transfer*x*x, transfer*x*y, transfer*y*y)))
+
+    def _evaluate_hmtf(self):
+        # Apply the transfer to both progressive waves before taking the real
+        # part. A complex filter on the already-real height loses quadrature.
+        packed = self._wave_hmtf_phased
+        negative = self._wave_phased_neg_conj
+        scratch = self._ifft_scratch
+        np.multiply(self._hmtf_pos, self._wave_phased_pos, out=packed)
+        np.multiply(self._hmtf_pos_conj, negative, out=scratch)
+        packed += scratch
+        packed *= .5
+        if self._hmtf.model == 'legacy':
+            self.hMTF[:] = self._ifft2_real(packed)
+            return
+
+        x, y = self._hmtf_directions
+        for field, first, last in zip(TENSOR_FIELDS, (x, x, y), (x, y, y)):
+            np.einsum('ij,ij,ij->ij', packed, first, last, out=scratch)
+            if field == 'hMTFxy':
+                # On a Nyquist axis only the other component changes sign.
+                # Correct the contribution of the opposite travelling mode.
+                if self.Nx % 2 == 0:
+                    directions = x[:, -1]*y[:, -1]
+                    if self.Ny % 2 == 0:
+                        directions[self.Ny//2] = 0.
+                    scratch[:, -1] -= directions*self._hmtf_pos_conj[:, -1]*negative[:, -1]
+                if self.Ny % 2 == 0:
+                    row = self.Ny//2
+                    columns = slice(1, -1 if self.Nx % 2 == 0 else None)
+                    scratch[row, columns] -= (x[row, columns]*y[row, columns]
+                                               * self._hmtf_pos_conj[row, columns]
+                                               * negative[row, columns])
+            getattr(self, field)[:] = sp.fft.irfft2(
+                scratch, s=(self.Ny, self.Nx), workers=self.workers)

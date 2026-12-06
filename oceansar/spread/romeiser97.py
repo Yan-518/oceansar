@@ -9,12 +9,10 @@ import numpy as np
 
 
 def romeiser97(k, theta, U_10, fetch):
-    # Parameter 'delta' (44) [Fixed to avoid log(0)!]
-    c_1 = 400.
-    _1_2d2 = np.where(k == 0., np.infty,
-                               0.14 + 0.5*(1 - np.exp(-k*U_10/c_1)) + 5*np.exp(2.5 - 2.6*np.log(U_10) - 1.3*np.log(k)))
-    # Spreading function (43)
-    # With an normalization factor so that it integrates to 1
-    S = np.exp(-theta**2 * _1_2d2) / np.sqrt(np.pi / _1_2d2)
-
-    return S
+    # Equations (43) and (44), with zero power at zero wavenumber.
+    k = np.asarray(k)
+    positive = k > 0.
+    safe_k = np.where(positive, k, 1.)
+    width = (.14 + .5*(1 - np.exp(-safe_k*U_10/400.))
+             + 5*np.exp(2.5 - 2.6*np.log(U_10) - 1.3*np.log(safe_k)))
+    return np.where(positive, np.exp(-theta**2*width)/np.sqrt(np.pi/width), 0.)

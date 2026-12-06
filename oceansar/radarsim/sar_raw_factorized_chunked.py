@@ -36,6 +36,10 @@ from oceansar.radarsim import range_profile as raw
 
 from oceansar.radarsim.point_targets import point_target_indices
 from oceansar.surfaces import OceanSurface
+from oceansar.surfaces.field_plots import plot_ocean_fields
+from oceansar.surfaces.hydrodynamic import (
+    HydrodynamicModulation, bragg_action_slope, bragg_power_gain,
+)
 from oceansar.surfaces.scene import SurfaceScene, periodic_azimuth_length
 from oceansar.swell_spec import dir_swell_spec as s_spec
 from oceansar.radarsim.factorize_raw import (
@@ -137,7 +141,8 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
     info = drtls.PrInfo(cfg.sim.verbosity, "SAR raw")
     # RAW
     wh_tol = cfg.srg.wh_tol
-    use_hmtf = cfg.srg.use_hmtf
+    hmtf = HydrodynamicModulation.from_config(cfg.srg)
+    use_hmtf = bool(hmtf.fields)
     scat_spec_enable = cfg.srg.scat_spec_enable
     scat_bragg_enable = cfg.srg.scat_bragg_enable
     scat_bragg_model = cfg.srg.scat_bragg_model
@@ -149,6 +154,7 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
     # SAR
     inc_angle = np.deg2rad(cfg.mode.inc_angle)
     f0 = cfg.sar.f0
+    k0 = 2.*np.pi*f0/const.c
     pol = cfg.mode.pol
     simpar['pol'] = pol
     simpar['f0'] = f0
@@ -207,7 +213,7 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
                                                 or not np.isclose(period, state.get('Ly'))))):
                 raise ValueError('Ocean state does not match the requested scene and Fourier period')
         try:
-            surface.load(ocean_file, compute)
+            surface.load(ocean_file, compute, hmtf=hmtf)
         except RuntimeError:
             pass
 
@@ -263,7 +269,7 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
                      dirspectrum_func=dirspectrum_func,
                      dir_swell_spec=dir_swell_spec,
                      workers=cfg.sim.nworkers,
-                     rng=surface_rng)
+                     rng=surface_rng, hmtf=hmtf)
 
         surface.save(ocean_file, scene_azimuth_length=cfg.ocean.Ly if period is not None else None)
 
@@ -298,6 +304,12 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
         plt.close()
 
     ocean_scene = SurfaceScene(surface, azimuth_length=cfg.ocean.Ly if period is not None else None)
+    hmtf_slope = (bragg_action_slope(cfg, surface, k0, inc_angle)
+                  if hmtf.model == 'orbital_straining' else 0.)
+    if getattr(cfg.ocean, 'plot_diagnostics', False):
+        plot_ocean_fields(surface, hmtf, hmtf_slope, scene=ocean_scene,
+                          directory=os.path.join(os.path.dirname(output_file), 'ocean_plots'))
+
     geometry_surface = ocean_scene if period is not None else surface
 
     # CALCULATE PARAMETERS
@@ -329,7 +341,6 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
 
     # lambda, K, resolution, time, etc.
     l0 = const.c/f0
-    k0 = 2.*np.pi*f0/const.c
     sr_res = const.c/(2.*rg_bw)
     simpar['sr_res'] = sr_res
     simpar['l0'] = l0
@@ -460,7 +471,9 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
                                           rmss_x=surface.rmss_x,
                                           rmss_y=surface.rmss_y,
                                           az_span=az_span,
-                                          use_lut=use_lut)
+                                          use_lut=use_lut,
+                                          unresolved_tilt=getattr(cfg.srg, 'bragg_unresolved_tilt', False),
+                                          surface_cutoff_wl=cfg.ocean.cutoff_wl)
         else:
             raise NotImplementedError('RCS model %s for Bragg scattering not implemented' % scat_bragg_model)
 
@@ -518,7 +531,7 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
             if update_rcs:
                 # The surface provider evaluates the Fourier period once per
                 # scene time. Cache RCS on the physical rows of this region.
-                rcs_fields = ('Diffx', 'Diffy', 'hMTF') if use_hmtf else ('Diffx', 'Diffy')
+                rcs_fields = ('Diffx', 'Diffy', *hmtf.fields)
                 for first in range(0, nblocks, blocks_per_chunk):
                     stop = min(first + blocks_per_chunk, nblocks)
                     rows = slice(first * block_rows, stop * block_rows)
@@ -527,9 +540,11 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
                         scene_time, rcs_fields)
                     powers = rcs_bragg.rcs(az_proj_angle[rows], ocean.Diffx, ocean.Diffy)
                     powers = dict(zip(('hh', 'vv'), powers)) if pol == 'DP' else {next(iter(profiles)): powers}
+                    if use_hmtf:
+                        gain = bragg_power_gain(hmtf.modulation(ocean, az_proj_angle[rows], hmtf_slope))
                     for name, power in powers.items():
                         if use_hmtf:
-                            power[0] *= 1 + np.maximum(ocean.hMTF, -1.)
+                            power *= gain
                         if name not in rcs_cache:
                             # Preserve the reference reduction order for the LUT
                             # and direct models, which have different layouts.
@@ -786,6 +801,11 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
     raw_file.set('f0', f0)
     raw_file.set('num_ch', num_ch)
     raw_file.set('ant_L', ant_l_tx)
+    raw_file.__file__.setncatts(hmtf.metadata(hmtf_slope))
+    if scat_bragg_enable:
+        raw_file.__file__.bragg_short_wave_spectrum = rcs_bragg.sw_spec_func
+        raw_file.__file__.bragg_short_wave_spreading = rcs_bragg.sw_dir_func
+        raw_file.__file__.setncatts(rcs_bragg.tilt_metadata())
     metadata.write_sampling(raw_file.__file__, prf, prf)
     labels = ['hh', 'vv'] if str(pol).lower() == 'dp' else [str(pol).lower()]
     metadata.write_geometry(raw_file.__file__, cfg, labels, surface=geometry_surface)

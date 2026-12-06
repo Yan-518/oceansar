@@ -4,6 +4,8 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from oceansar.surfaces.hydrodynamic import TENSOR_FIELDS
+
 
 def periodic_azimuth_length(ocean):
     """Return the configured Fourier period in metres, or None for a dense ocean."""
@@ -109,6 +111,8 @@ class SurfaceScene:
                        Diffxx=-kx*kx, Diffyy=-ky*ky, Diffxy=-kx*ky,
                        Vx=omega*kx/k, Vy=omega*ky/k, Vz=-1j*omega,
                        Ax=-1j*omega**2*kx/k, Ay=-1j*omega**2*ky/k, Az=-omega**2)
+        if fields.keys() & set(TENSOR_FIELDS):
+            factors.update(surface.hmtf_swell_transfers())
         for name in fields.keys() & factors.keys():
             value = fields[name]
             fields[name] = value + np.real(factors[name] * phase).astype(value.dtype)

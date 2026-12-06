@@ -21,6 +21,8 @@ diagnostic plots as you work.
   interferometry and along-track interferometry (ATI), and compute wave
   cross-spectra. Start with the small `stripmap example <par/sim_example.cfg>`_
   or use the `ROSE-L example <par/sim_example_rosel.cfg>`_ for ScanSAR.
+* `Hydrodynamic modulation GMFs <Notebooks/hmtf_gmf.ipynb>`_ compares the
+  legacy and orbital-straining transfers against unmodulated NRCS and Doppler.
 
 
 Open the notebook with a Python kernel that has OceanSAR and its dependencies
