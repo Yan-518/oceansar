@@ -119,9 +119,12 @@ def write_geometry(dataset, cfg, labels, *, surface=None):
                 for key in names if hasattr(section, key) and key != 'elements'}
     geometry = dict(orbit=fields(cfg.orbit, vars(cfg.orbit)),
                     ocean=fields(cfg.ocean, ('Lx', 'Ly', 'dx', 'dy', 'Nx', 'Ny',
-                                             'opt_res', 'fft_max_prime')))
+                                             'opt_res', 'fft_max_prime',
+                                             'azimuth_cell_centres')))
     if surface is not None:
         geometry['ocean'].update(fields(surface, ('Lx', 'Ly', 'dx', 'dy', 'Nx', 'Ny')))
+        if getattr(surface, 'azimuth_cell_centres', False):
+            geometry['ocean']['azimuth_cell_centres'] = True
     dataset.processing_geometry = json.dumps(geometry, sort_keys=True)
     dataset.acquisition_mode = cfg.mode.mode
     dataset.polarizations = json.dumps(list(labels))

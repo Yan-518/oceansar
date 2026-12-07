@@ -188,8 +188,11 @@ def factorize_raw_params(cfg, params, surface, info, internal_oversampling=8,
         block_ly = 1/(params["t_step"]*internal_oversampling*ly2dop)
         info.msg("Block size in azimuth: %f m" % block_ly)
         # Make the block size divide the surface grid exactly.
-        nblocks = _next_divisor_at_least(
-            surface.Ny, np.ceil(surface.Ly/block_ly))
+        minimum_blocks = np.ceil(surface.Ly/block_ly)
+        if getattr(surface, 'azimuth_cell_centres', False):
+            # Keep each physical factorization block within one memory region.
+            minimum_blocks = max(minimum_blocks, np.ceil(surface.Ny/surface.period_rows))
+        nblocks = _next_divisor_at_least(surface.Ny, minimum_blocks)
         block_ly = surface.Ly/nblocks
         info.msg("Adjusted block size in azimuth: %f m" % block_ly)
         info.msg("Number of blocks: %i" % nblocks)
@@ -215,7 +218,8 @@ def factorize_raw_params(cfg, params, surface, info, internal_oversampling=8,
 
 def aggregate_factorized_raw(proc_raw_hh, proc_raw_vv, 
                             sr_surface_fct, sr_surface_fct_full,
-                            params, surface, cfg, info, workers=4):
+                            params, surface, cfg, info, workers=4, *, out=None,
+                            track_blocks=None):
     """Interpolate block residual fields and restore their full range reference.
 
     Parameters
@@ -238,6 +242,13 @@ def aggregate_factorized_raw(proc_raw_hh, proc_raw_vv,
         Progress logger. workers specifies the SciPy FFT worker count.
     workers : int, optional
         FFT worker count, default 4.
+    out : pair of arrays or None, optional
+        Accumulate directly into the retained HH/VV pulse and range grids.
+        Use None for a disabled polarization. Regional input profiles and
+        full-rate references must carry their own block count in params.
+    track_blocks : callable or None, optional
+        Wrap the block iterator in an enclosing acquisition's progress tracker.
+        None displays the usual per-block progress bar.
 
     Returns
     -------
@@ -248,7 +259,9 @@ def aggregate_factorized_raw(proc_raw_hh, proc_raw_vv,
     """
     # Now we need to upsample, and restore the full RCM and phase
     # We will do this block by block, to save memory
-    info.msg("Interpolate and restore full phase and RCM")
+    if track_blocks is None:
+        info.msg("Interpolate and restore full phase and RCM")
+        track_blocks = tqdm
     nblocks = params["nblocks"]
     az_steps = params["az_steps"]
     if proc_raw_vv is None:
@@ -263,17 +276,23 @@ def aggregate_factorized_raw(proc_raw_hh, proc_raw_vv,
     do_vv = proc_raw_vv is not None
     proc_raw_hh_full = None
     proc_raw_vv_full = None
+    crop_start = params["az_crop_start"]
+    crop_stop = crop_start + params["output_az_steps"]
+    if out is not None:
+        proc_raw_hh_full, proc_raw_vv_full = out
     if do_hh:
-        proc_raw_hh_full = np.zeros([proc_raw_hh.shape[0], az_steps_out, rg_samp_zp], dtype=np.complex64)
+        if out is None:
+            proc_raw_hh_full = np.zeros([proc_raw_hh.shape[0], az_steps_out, rg_samp_zp], dtype=np.complex64)
         proc_raw_hh_block = np.zeros([proc_raw_hh.shape[0], az_steps_out, rg_samp_zp], dtype=np.complex64)
 
     if do_vv:
-        proc_raw_vv_full = np.zeros([proc_raw_vv.shape[0], az_steps_out, rg_samp_zp], dtype=np.complex64)
+        if out is None:
+            proc_raw_vv_full = np.zeros([proc_raw_vv.shape[0], az_steps_out, rg_samp_zp], dtype=np.complex64)
         proc_raw_vv_block = np.zeros([proc_raw_vv.shape[0], az_steps_out, rg_samp_zp], dtype=np.complex64)
     #rg_freq = (np.fft.fftfreq(rg_samp_zp))[np.newaxis, np.newaxis, :]
     rg_freq = np.fft.fftfreq(rg_samp_zp).astype(np.float32)[np.newaxis, np.newaxis, :]
 
-    for b in tqdm(range(nblocks)):
+    for b in track_blocks(range(nblocks)):
             # We need to restore the full RCM and phase for each block, and then aggregate
             # First we need to upsample the raw data for this block
             proc_raw_hh_b = None
@@ -303,7 +322,8 @@ def aggregate_factorized_raw(proc_raw_hh, proc_raw_vv,
                 proc_raw_hh_block = sp.fft.fft(proc_raw_hh_block, axis=2, workers=workers)
                 proc_raw_hh_block *=  range_phasor_b
                 proc_raw_hh_block = sp.fft.ifft(proc_raw_hh_block, axis=2, workers=workers)
-                proc_raw_hh_full +=  proc_raw_hh_block
+                proc_raw_hh_full += (proc_raw_hh_block if out is None else
+                                     proc_raw_hh_block[:, crop_start:crop_stop, :rg_samp])
                 
             if do_vv:
                 proc_raw_vv_b = proc_raw_vv[:, :, b, :]
@@ -314,9 +334,10 @@ def aggregate_factorized_raw(proc_raw_hh, proc_raw_vv,
                 proc_raw_vv_block = sp.fft.fft(proc_raw_vv_block, axis=2, workers=workers)
                 proc_raw_vv_block *=  range_phasor_b
                 proc_raw_vv_block = sp.fft.ifft(proc_raw_vv_block, axis=2, workers=workers)
-                proc_raw_vv_full +=  proc_raw_vv_block
-    crop_start = params["az_crop_start"]
-    crop_stop = crop_start + params["output_az_steps"]
+                proc_raw_vv_full += (proc_raw_vv_block if out is None else
+                                     proc_raw_vv_block[:, crop_start:crop_stop, :rg_samp])
+    if out is not None:
+        return out
     if do_hh:
         proc_raw_hh_full = proc_raw_hh_full[
             :, crop_start:crop_stop, :rg_samp]

@@ -30,6 +30,11 @@ from oceansar.radarsim import range_profile as raw
 
 from oceansar.radarsim.point_targets import point_target_indices
 from oceansar.surfaces import OceanSurface
+from oceansar.surfaces.field_plots import plot_ocean_fields
+from oceansar.surfaces.hydrodynamic import (
+    HydrodynamicModulation, bragg_action_slope, bragg_power_gain,
+)
+from oceansar.surfaces.scene import periodic_azimuth_length
 from oceansar.swell_spec import dir_swell_spec as s_spec
 from oceansar.radarsim.factorize_raw import (
     aggregate_factorized_raw,
@@ -54,7 +59,8 @@ def sar_raw(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
         retain the unchunked backend until their chunked support is available.
         srg.factorize_blocks_per_chunk is a positive integer (default 16),
         controlling workspace grouping without changing physical blocks,
-        sampling, guard counts or interpolation.
+        sampling, guard counts or interpolation. ocean.periodic_azimuth_length
+        opts into a bounded Fourier period on the chunked backend.
     output_file : str or path-like
         Destination RawFile, replaced on a successful rerun as in the original
         interface. Samples are ideal and uncalibrated, with axes
@@ -65,8 +71,7 @@ def sar_raw(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
     reuse_ocean_file : bool, optional
         Reuse an initialized ocean state when possible.
     plot_save : bool, optional
-        Forward diagnostic plotting selection to the backend. The existing
-        backends still save some diagnostic images when this is False.
+        Forward diagnostic plotting selection to the backend.
     bistatic : bool, optional
         Enable bistatic GeoHistory geometry. Scattering/antenna models retain
         their existing quasi-monostatic approximations.
@@ -93,6 +98,9 @@ def sar_raw(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
     cfg = tpio.ConfigFile(cfg_file)
     chunked = (cfg.srg.factorize and
                (not cfg.srg.scat_spec_enable or cfg.srg.scat_spec_mode == 'kodis'))
+    if periodic_azimuth_length(getattr(cfg, 'ocean', None)) is not None and not chunked:
+        raise ValueError('Periodic ocean regions require srg.factorize=True and support Bragg, '
+                         'Kodis and point targets')
     if chunked:
         from oceansar.radarsim.sar_raw_factorized_chunked import sar_raw_factorized_chunked
         return sar_raw_factorized_chunked(
@@ -176,6 +184,8 @@ def sar_raw_standard(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
     ## CONFIGURATION FILE
     # Note: variables are 'copied' to reduce code verbosity
     cfg = resolve_acquisition(tpio.ConfigFile(cfg_file))
+    if periodic_azimuth_length(cfg.ocean) is not None:
+        raise ValueError('Use sar_raw with srg.factorize=True for periodic ocean regions')
     antennas = SarAntenna.from_config(cfg)
     b_ati, b_xti = channel_positions(cfg)
     has_cross_track_baseline = bool(np.any(b_xti != 0.0))
@@ -186,7 +196,8 @@ def sar_raw_standard(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
     info = drtls.PrInfo(cfg.sim.verbosity, "SAR raw")
     # RAW
     wh_tol = cfg.srg.wh_tol
-    use_hmtf = cfg.srg.use_hmtf
+    hmtf = HydrodynamicModulation.from_config(cfg.srg)
+    use_hmtf = bool(hmtf.fields)
     scat_spec_enable = cfg.srg.scat_spec_enable
     scat_spec_mode = cfg.srg.scat_spec_mode
     scat_bragg_enable = cfg.srg.scat_bragg_enable
@@ -251,9 +262,11 @@ def sar_raw_standard(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
     # Try to reuse initialized surface
     if reuse_ocean_file:
         try:
-            surface.load(ocean_file, compute)
+            surface.load(ocean_file, compute, hmtf=hmtf)
         except RuntimeError:
             pass
+        if getattr(surface, 'scene_azimuth_length', None) is not None:
+            raise ValueError('A periodic ocean state requires factorized periodic raw generation')
 
     if (not reuse_ocean_file) or (not surface.initialized):
         if hasattr(cfg.ocean, 'use_buoy_data'):
@@ -307,7 +320,7 @@ def sar_raw_standard(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
                      dirspectrum_func=dirspectrum_func,
                      dir_swell_spec=dir_swell_spec,
                      workers=cfg.sim.nworkers,
-                     rng=surface_rng)
+                     rng=surface_rng, hmtf=hmtf)
 
         surface.save(ocean_file)
  
@@ -473,6 +486,12 @@ def sar_raw_standard(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
         if do_vv:
             proc_raw_vv = np.zeros([num_ch, simpar["az_steps"], rg_samp], dtype=complex)
             proc_raw_vv_ = np.zeros([rg_samp], dtype=complex)
+    hmtf_slope = (bragg_action_slope(cfg, surface, k0, inc_angle)
+                  if hmtf.model == 'orbital_straining' else 0.)
+    if getattr(cfg.ocean, 'plot_diagnostics', False):
+        plot_ocean_fields(surface, hmtf, hmtf_slope,
+                          directory=os.path.join(os.path.dirname(output_file), 'ocean_plots'))
+
     t_last_rcs_bragg = -1.
     last_progress = -1
     NRCS_avg_vv = np.zeros(simpar["az_steps"], dtype=float)
@@ -540,7 +559,9 @@ def sar_raw_standard(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
                                           rmss_x=surface.rmss_x,
                                           rmss_y=surface.rmss_y, 
                                           az_span=az_span,
-                                          use_lut=use_lut)
+                                          use_lut=use_lut,
+                                          unresolved_tilt=getattr(cfg.srg, 'bragg_unresolved_tilt', False),
+                                          surface_cutoff_wl=cfg.ocean.cutoff_wl)
         else:
             raise NotImplementedError('RCS model %s for Bragg scattering not implemented' % scat_bragg_model)
 
@@ -712,14 +733,11 @@ def sar_raw_standard(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
                                                      surface.Diffy)
 
                 if use_hmtf:
-                    # Fix Bad MTF points
-                    surface.hMTF[np.where(surface.hMTF < -1)] = -1
+                    gain = bragg_power_gain(hmtf.modulation(surface, az_proj_angle, hmtf_slope))
                     if do_hh:
-                        RCS_bragg_hh[0] *= (1 + surface.hMTF)
-                        RCS_bragg_hh[1] *= (1 + surface.hMTF)
+                        RCS_bragg_hh *= gain
                     if do_vv:
-                        RCS_bragg_vv[0] *= (1 + surface.hMTF)
-                        RCS_bragg_vv[1] *= (1 + surface.hMTF)
+                        RCS_bragg_vv *= gain
 
                 t_last_rcs_bragg = t_now
 
@@ -975,6 +993,11 @@ def sar_raw_standard(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
     raw_file.set('f0', f0)
     raw_file.set('num_ch', num_ch)
     raw_file.set('ant_L', ant_l_tx)
+    raw_file.__file__.setncatts(hmtf.metadata(hmtf_slope))
+    if scat_bragg_enable:
+        raw_file.__file__.bragg_short_wave_spectrum = rcs_bragg.sw_spec_func
+        raw_file.__file__.bragg_short_wave_spreading = rcs_bragg.sw_dir_func
+        raw_file.__file__.setncatts(rcs_bragg.tilt_metadata())
     metadata.write_sampling(raw_file.__file__, prf, prf)
     labels = ['hh', 'vv'] if str(pol).lower() == 'dp' else [str(pol).lower()]
     metadata.write_geometry(raw_file.__file__, cfg, labels, surface=surface)
