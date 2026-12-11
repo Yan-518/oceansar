@@ -29,6 +29,9 @@ class SARReconstructionTests(unittest.TestCase):
             sar_reconstruction._normalize_group_values(2, 2, 'K'), [2, 2])
         self.assertEqual(
             sar_reconstruction._normalize_group_values(
+                np.array([2., 3.]), 2, 'K'), [2, 3])
+        self.assertEqual(
+            sar_reconstruction._normalize_group_values(
                 [2, 1], 2, 'upsample_factor'), [2, 1])
         np.testing.assert_array_equal(
             sar_reconstruction._common_sample_rate_factors(

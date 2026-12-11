@@ -29,7 +29,8 @@ class ConfigFile():
                             - float_var=2.35e6
                           * Booleans
                             - bool_var=True
-                          * Arrays (1-D, Floats or strings, or Booleans)
+                          * Arrays (1-D, floats or strings, booleans; nested
+                            lists are also accepted)
                             - array_flt = [1.22, 3.43]
                             - array_str = ['a','b']
                             - array_bool = [True, False, True]
@@ -116,8 +117,12 @@ class ConfigFile():
                             vars(current_section)[s.group(1)] = True if s.group(2) == 'True' else False
                         # Arrays
                         elif s.group(2)[0] == '[':
+                            # Nested arrays
+                            if s.group(2).startswith('[['):
+                                vars(current_section)[s.group(1)] = ast.literal_eval(
+                                    s.group(2))
                             # String array
-                            if s.group(2)[1] == '\'':
+                            elif s.group(2)[1] == '\'':
                                 s_n = s.group(2).replace('\'', '')
                                 vars(current_section)[s.group(1)] = s_n[1:-1].split(',')
                             elif ((s.group(2)[1]) == 'T' or

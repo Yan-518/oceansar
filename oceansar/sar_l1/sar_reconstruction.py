@@ -75,11 +75,21 @@ def _normalize_group_values(value, group_count, name, defaults=None):
         raise ValueError(
             f'{name} must contain one value per channel group '
             f'(expected {group_count}, got {len(values)})')
-    if any(isinstance(item, (bool, np.bool_))
-           or not isinstance(item, (int, np.integer))
-           or item < 1 for item in values):
-        raise ValueError(f'{name} values must be positive integers')
-    return [int(item) for item in values]
+    normalized = []
+    for item in values:
+        if isinstance(item, (bool, np.bool_)):
+            raise ValueError(f'{name} values must be positive integers')
+        if isinstance(item, (int, np.integer)):
+            integer = int(item)
+        elif (isinstance(item, (float, np.floating))
+              and np.isfinite(item) and item.is_integer()):
+            integer = int(item)
+        else:
+            raise ValueError(f'{name} values must be positive integers')
+        if integer < 1:
+            raise ValueError(f'{name} values must be positive integers')
+        normalized.append(integer)
+    return normalized
 
 
 def _validate_group_ambiguities(groups, ambiguity_counts):
