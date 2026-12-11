@@ -105,17 +105,30 @@ def _common_sample_rate_factors(ambiguity_counts, upsample_factors,
     return factors
 
 
+def _group_reference_baseline(baselines):
+    if len(baselines) == 5:
+        return 0.0
+    return float(np.mean(baselines))
+
+
 def _baseline_transfer_matrix(baselines, f_matrix, wavelength, sr0,
-                              v_orbit):
+                              v_orbit, reference_baseline):
     baseline_phase = (
         baselines[None, :, None] ** 2 / (2 * wavelength * sr0)
         + baselines[None, :, None] * f_matrix[:, None, :] / v_orbit
     )
-    return np.exp(-1j * np.pi * baseline_phase)
+    reference_phase = (
+        reference_baseline**2 / (2 * wavelength * sr0)
+        + reference_baseline * f_matrix / v_orbit
+    )
+    return np.exp(-1j * np.pi * (
+        baseline_phase - reference_phase[:, None, :]
+    ))
 
 
-def _reconstruct_group(raw_data, baselines, K, prf, wavelength, sr0,
-                       v_orbit, upsample_factor, downsample_factor):
+def _reconstruct_group(raw_data, baselines, reference_baseline, K, prf,
+                       wavelength, sr0, v_orbit, upsample_factor,
+                       downsample_factor):
     n_channels, n_azimuth, n_range = raw_data.shape
     baselines = np.asarray(baselines, dtype=float)
     if baselines.shape != (n_channels,) or K > n_channels:
@@ -126,7 +139,7 @@ def _reconstruct_group(raw_data, baselines, K, prf, wavelength, sr0,
     aliases = k_start[:, None] + np.arange(K)[None, :]
     f_matrix = doppler[:, None] + aliases * prf
     transfer = _baseline_transfer_matrix(
-        baselines, f_matrix, wavelength, sr0, v_orbit)
+        baselines, f_matrix, wavelength, sr0, v_orbit, reference_baseline)
     if K == n_channels:
         inverse = K * np.linalg.inv(transfer)
     else:
@@ -191,9 +204,10 @@ def raw_reconstr(cfg, raw_output_file, reconstr_output_file, K,
         Each group is reconstructed independently into one output channel.
         Groups may use different K values, but must share the same output
         sampling grid. If ``downsample_factor`` is omitted, each group is
-        decimated by its own K. The transfer inversion uses a zero-baseline
-        phase reference, while output ``b_ati`` stores the mean physical
-        baseline of each input group. A single group is valid;
+        decimated by its own K. Groups of exactly five channels use a
+        zero-baseline phase reference; other groups use their mean baseline.
+        Output ``b_ati`` stores the mean physical baseline of each group.
+        A single group is valid;
         for example, ``channel_groups=[[0, 1]]`` reconstructs one output.
         Defaults to the first five available channels as one group.
     upsample_factor : int or sequence of int, optional
@@ -273,14 +287,16 @@ def raw_reconstr(cfg, raw_output_file, reconstr_output_file, K,
         ambiguity_counts, upsample_factors, downsample_factors)
     reconstructions = []
     reference_baselines = []
+    phase_reference_baselines = []
     for group, count, upsample, downsample in zip(
             groups, ambiguity_counts, upsample_factors, downsample_factors):
         group_baselines = b_ati[group]
-        reference_baseline = float(np.mean(group_baselines))
+        reference_baseline = _group_reference_baseline(group_baselines)
         reconstructions.append(_reconstruct_group(
-            raw_data[0, group, :, :], group_baselines, count, prf, l0, sr0,
-            v_orbit, upsample, downsample))
-        reference_baselines.append(reference_baseline)
+            raw_data[0, group, :, :], group_baselines, reference_baseline,
+            count, prf, l0, sr0, v_orbit, upsample, downsample))
+        reference_baselines.append(float(np.mean(group_baselines)))
+        phase_reference_baselines.append(reference_baseline)
     output_sizes = {reconstruction.shape[0]
                     for reconstruction in reconstructions}
     if len(output_sizes) != 1:
@@ -379,9 +395,12 @@ def raw_reconstr(cfg, raw_output_file, reconstr_output_file, K,
         upsample_factors)
     reconstr_file.__file__.reconstruction_downsample_factors = json.dumps(
         downsample_factors)
+    reconstr_file.__file__.reconstruction_phase_reference_baselines = json.dumps(
+        phase_reference_baselines)
     reconstr_file.__file__.reconstruction_reference = (
-        'Transfer inversion uses zero-baseline phase reference; b_ati stores '
-        'the arithmetic-mean physical baseline of each selected input group')
+        'Groups of exactly five channels use a zero-baseline phase reference; '
+        'other groups use their arithmetic-mean baseline. b_ati always stores '
+        'the arithmetic-mean physical baseline of each selected input group.')
     reconstr_file.__file__.polarizations = json.dumps(output_labels)
     for name, value in copied_attributes.items():
         reconstr_file.__file__.setncattr(name, value)
