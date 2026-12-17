@@ -154,6 +154,87 @@ class SARReconstructionTests(unittest.TestCase):
                 self.assertEqual(output.shape, (1, 2, 8, 2))
                 self.assertTrue(np.isfinite(output).all())
 
+    def test_single_channel_group_passes_through_and_resamples(self):
+        with tempfile.TemporaryDirectory() as directory:
+            raw_path = Path(directory) / 'raw.nc'
+            output_path = Path(directory) / 'reconstructed.nc'
+            shape = (1, 3, 8, 2)
+            samples = np.arange(np.prod(shape)).reshape(shape)
+            raw = samples + 1j * samples / 10
+            raw_file = ocs_io.RawFile(str(raw_path), 'w', shape)
+            raw_file.set('raw_data*', raw)
+            for name, value in {
+                'inc_angle': 30.,
+                'f0': 1.2575e9,
+                'ant_L': 11.,
+                'prf': 1000.,
+                'v_ground': 7000.,
+                'orbit_alt': 700e3,
+                'sr0': 700e3,
+                'az0': 0.,
+                'rg_sampling': 10e6,
+                'rg_bw': 8e6,
+                'num_ch': 3,
+            }.items():
+                raw_file.set(name, value)
+            raw_file.set('b_ati', [0., 2.2, 4.4])
+            raw_file.set('b_xti', np.zeros(3))
+            raw_file.set('sr_pt', np.arange(shape[2], dtype=float))
+            raw_file.set('NRCS_avg', np.ones((1, shape[2])))
+            raw_file.__file__.polarizations = json.dumps(['vv'])
+            raw_file.close()
+
+            def reconstruct_group(group_data, baselines, reference_baseline,
+                                  count, prf, wavelength, sr0, v_orbit,
+                                  upsample, downsample):
+                self.assertEqual(group_data.shape[0], 2)
+                np.testing.assert_allclose(group_data, raw[0, [1, 2]], atol=2e-6)
+                self.assertEqual(count, 2)
+                return np.full((16, shape[3]), 9. + 0j)
+
+            with patch.object(
+                    sar_reconstruction, 'make_geohistory',
+                    return_value=object()), patch.object(
+                    sar_reconstruction, 'mean_orbital_velocity',
+                    return_value=7500.), patch.object(
+                    sar_reconstruction, '_reconstruct_group',
+                    side_effect=reconstruct_group) as reconstruct, patch.object(
+                    sar_reconstruction.drtls, 'quadresample',
+                    create=True,
+                    side_effect=lambda values, coordinates, extrapolate:
+                    np.interp(coordinates, np.arange(len(values)), values)), patch.object(
+                    sar_reconstruction.drtls, 'linresample',
+                    create=True,
+                    side_effect=lambda values, coordinates, axis, extrapolate:
+                    np.stack([
+                        np.interp(coordinates, np.arange(row.size), row)
+                        for row in values
+                    ], axis=0)):
+                sar_reconstruction.raw_reconstr(
+                    object(), str(raw_path), str(output_path), K=[2, 2],
+                    upsample_factor=[2, 1], downsample_factor=[1, 1],
+                    channel_groups=[[0], [1, 2]])
+
+            reconstruct.assert_called_once()
+            with Dataset(output_path) as product:
+                output = (
+                    product.variables['raw_data_r'][:]
+                    + 1j * product.variables['raw_data_i'][:])
+                expected_passthrough = sar_reconstruction.resample_poly(
+                    raw[0, 0], up=2, down=1, axis=0)
+                np.testing.assert_allclose(
+                    output[0, 0], expected_passthrough, atol=2e-6)
+                np.testing.assert_allclose(output[0, 1], 9. + 0j)
+                np.testing.assert_allclose(
+                    product.variables['b_ati'][:], [0., 3.3])
+                self.assertEqual(
+                    json.loads(product.reconstruction_ambiguity_counts),
+                    [1, 2])
+                phase_references = json.loads(
+                    product.reconstruction_phase_reference_baselines)
+                self.assertIsNone(phase_references[0])
+                self.assertAlmostEqual(phase_references[1], 3.3)
+
 
 if __name__ == '__main__':
     unittest.main()

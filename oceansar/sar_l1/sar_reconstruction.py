@@ -208,29 +208,34 @@ def raw_reconstr(cfg, raw_output_file, reconstr_output_file, K,
         both recorded in the product metadata.
     K : int or sequence of int
         Number of ambiguities to reconstruct. A scalar applies to all groups;
-        a sequence supplies one value per group. Each group must contain at
-        least its corresponding K input channels.
+        a sequence supplies one value per group. Each multi-channel group must
+        contain at least its corresponding K input channels. Single-channel
+        groups bypass reconstruction and use an effective K of 1; their
+        configured K value is ignored.
     channel_groups : sequence of sequences of int, optional
-        Each group is reconstructed independently into one output channel.
-        Groups may use different K values, but must share the same output
-        sampling grid. If ``downsample_factor`` is omitted, each group is
-        decimated by its own K. Groups of exactly five channels use a
-        zero-baseline phase reference; other groups use their mean baseline.
-        Output ``b_ati`` stores the mean physical baseline of each group.
+        Each multi-channel group is reconstructed independently into one
+        output channel; single-channel groups are passed through. Groups may
+        use different K values, but must share the same output sampling grid.
+        If ``downsample_factor`` is omitted, each group is decimated by its
+        effective K (one for a single-channel group). Reconstructed groups of
+        exactly five channels use a zero-baseline phase reference; other
+        reconstructed groups use their mean baseline. Single-channel groups
+        are not phase-referenced. Output ``b_ati`` stores the mean physical
+        baseline of each group.
         A single group is valid;
         for example, ``channel_groups=[[0, 1]]`` reconstructs one output.
         Defaults to the first five available channels as one group.
     upsample_factor : int or sequence of int, optional
-        Integer interpolation factor applied after reconstruction. A scalar
-        applies to all groups; a sequence supplies one value per group.
-        Defaults to 1.
+        Integer resampling factor applied to each reconstructed or
+        pass-through group. A scalar applies to all groups; a sequence
+        supplies one value per group. Defaults to 1.
     downsample_factor : int or sequence of int, optional
-        Integer decimation factor applied after reconstruction. A scalar
+        Integer decimation factor applied to each group's output. A scalar
         applies to all groups; a sequence supplies one value per group.
-        Defaults to each group's K.
+        Defaults to each group's effective K (one for a single-channel group).
         The output sampling rate is
-        ``K * upsample_factor / downsample_factor * input_PRF`` for each
-        group; all groups must have the same output rate.
+        ``effective_K * upsample_factor / downsample_factor * input_PRF``
+        for each group; all groups must have the same output rate.
 
     Returns
     -------
@@ -284,8 +289,20 @@ def raw_reconstr(cfg, raw_output_file, reconstr_output_file, K,
     if b_ati.shape != (raw_channel_count,) or not np.isfinite(b_ati).all():
         raise ValueError("Raw b_ati must have one finite value per channel")
     groups = _normalize_channel_groups(channel_groups, raw_channel_count)
-    ambiguity_counts = _normalize_group_values(K, len(groups), 'K')
+    configured_ambiguity_counts = _normalize_group_values(
+        K, len(groups), 'K')
+    ambiguity_counts = [
+        count if len(group) > 1 else 1
+        for group, count in zip(groups, configured_ambiguity_counts)
+    ]
     _validate_group_ambiguities(groups, ambiguity_counts)
+    for group_index, (group, configured_count) in enumerate(
+            zip(groups, configured_ambiguity_counts)):
+        if len(group) == 1:
+            print(
+                f"Channel group {group_index} has one channel; passing it "
+                f"through without ambiguity reconstruction "
+                f"(configured K={configured_count} is ignored).")
     N_az = raw_data.shape[2]
     N_rg = raw_data.shape[3]
     upsample_factors = _normalize_group_values(
@@ -301,12 +318,20 @@ def raw_reconstr(cfg, raw_output_file, reconstr_output_file, K,
     for group, count, upsample, downsample in zip(
             groups, ambiguity_counts, upsample_factors, downsample_factors):
         group_baselines = b_ati[group]
-        reference_baseline = _group_reference_baseline(group_baselines)
-        reconstructions.append(_reconstruct_group(
-            raw_data[0, group, :, :], group_baselines, reference_baseline,
-            count, prf, l0, sr0, v_orbit, upsample, downsample))
+        if len(group) == 1:
+            group_data = raw_data[0, group[0], :, :]
+            if upsample != 1 or downsample != 1:
+                group_data = resample_poly(
+                    group_data, up=upsample, down=downsample, axis=0)
+            reconstructions.append(group_data)
+            phase_reference_baselines.append(None)
+        else:
+            reference_baseline = _group_reference_baseline(group_baselines)
+            reconstructions.append(_reconstruct_group(
+                raw_data[0, group, :, :], group_baselines, reference_baseline,
+                count, prf, l0, sr0, v_orbit, upsample, downsample))
+            phase_reference_baselines.append(reference_baseline)
         reference_baselines.append(float(np.mean(group_baselines)))
-        phase_reference_baselines.append(reference_baseline)
     output_sizes = {reconstruction.shape[0]
                     for reconstruction in reconstructions}
     if len(output_sizes) != 1:
@@ -408,9 +433,11 @@ def raw_reconstr(cfg, raw_output_file, reconstr_output_file, K,
     reconstr_file.__file__.reconstruction_phase_reference_baselines = json.dumps(
         phase_reference_baselines)
     reconstr_file.__file__.reconstruction_reference = (
-        'Groups of exactly five channels use a zero-baseline phase reference; '
-        'other groups use their arithmetic-mean baseline. b_ati always stores '
-        'the arithmetic-mean physical baseline of each selected input group.')
+        'Single-channel groups are passed through without phase re-referencing. '
+        'Reconstructed groups of exactly five channels use a zero-baseline '
+        'phase reference; other reconstructed groups use their '
+        'arithmetic-mean baseline. b_ati always stores the arithmetic-mean '
+        'physical baseline of each selected input group.')
     reconstr_file.__file__.polarizations = json.dumps(output_labels)
     for name, value in copied_attributes.items():
         reconstr_file.__file__.setncattr(name, value)
