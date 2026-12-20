@@ -42,7 +42,7 @@ def validate_raw_paths(*paths):
     """
     resolved = [Path(path).resolve() for path in paths]
     if len(set(resolved)) != len(resolved):
-        raise ValueError('Ideal raw, system raw and focused output must have different filenames')
+        raise ValueError('All raw-processing input and output paths must be distinct')
     for i, path in enumerate(resolved):
         for other in resolved[i+1:]:
             if path.exists() and other.exists() and path.samefile(other):

@@ -165,6 +165,23 @@ class SARSystemErrorTests(unittest.TestCase):
         self.assertFalse(self.system.exists())
         self.assertEqual(self.ideal.read_bytes(), self.original_bytes)
 
+    def test_simulator_rejects_reconstruction_overwriting_raw_input(self):
+        from oceansar.radarsim.oceansar_sarsim import sarsim
+
+        text = self.cfg.read_text().replace('proc_run=False', 'proc_run=True')
+        text = text.replace(
+            '[sim]\n',
+            '[sim]\nreconstruction_run=True\n'
+            'reconstr_raw_file=ideal.nc\n')
+        self.cfg.write_text(text)
+        with patch(
+                'oceansar.radarsim.oceansar_sarsim.sar_system_errors'
+        ) as system_errors, contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, 'paths must be distinct'):
+                sarsim(str(self.cfg))
+        system_errors.assert_not_called()
+        self.assertEqual(self.ideal.read_bytes(), self.original_bytes)
+
 
 if __name__ == '__main__':
     unittest.main()
