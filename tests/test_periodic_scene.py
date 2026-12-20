@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import re
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 from netCDF4 import Dataset
 import numpy as np
+from tqdm import tqdm
 
 from oceansar import ocs_io
 from oceansar.radarsim.sar_raw import sar_raw
@@ -112,17 +114,27 @@ class PeriodicSceneTests(unittest.TestCase):
                     assembled.update(vars(whole))
                 return SimpleNamespace(**{name: assembled[name][rows] for name in fields})
 
+            def immediate_bar(*args, **kwargs):
+                kwargs['mininterval'] = 0
+                return tqdm(*args, **kwargs)
+
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 sar_raw(str(config), root/'initial.nc', ocean, plot_save=False)
-                with contextlib.redirect_stderr(io.StringIO()) as progress_log:
+                with contextlib.redirect_stderr(io.StringIO()) as progress_log, patch(
+                        'oceansar.radarsim.sar_raw_factorized_chunked.tqdm', side_effect=immediate_bar):
                     sar_raw(str(config), root/'regional.nc', ocean, True, plot_save=False)
                 with patch.object(SurfaceScene, 'factorization_regions',
                                   lambda scene, _: iter([slice(0, scene.Ny)])), \
                      patch.object(SurfaceScene, 'region', read_from_dense_scene):
                     sar_raw(str(config), root/'one_region.nc', ocean, True, plot_save=False)
             progress = progress_log.getvalue()
-            self.assertRegex(progress, r'SAR raw echoes:\s+50\.0%[^\r\n]*region 2/2 · range references')
-            self.assertRegex(progress, r'SAR raw echoes:\s+100\.0%[^\r\n]*region 2/2 · reconstruct and add')
+            self.assertRegex(progress, r'SAR raw echoes:\s+50\.00%[^\r\n]*region 2/2 · range references')
+            self.assertRegex(progress, r'SAR raw echoes:\s+100\.00%[^\r\n]*region 2/2 · reconstruct and add')
+            self.assertRegex(progress, r'coarse pulse 1/\d+ · Bragg · blocks [1-9]\d*/\d+')
+            self.assertRegex(progress, r'coarse pulse 1/\d+ · VV ch 1/2 · blocks [1-9]\d*/\d+')
+            self.assertRegex(progress, r'reconstruct and add · block 1/\d+ · VV range FFT')
+            percentages = [float(value) for value in re.findall(r'SAR raw echoes:\s+([0-9.]+)%', progress)]
+            self.assertEqual(percentages, sorted(percentages))
             self.assertNotIn('it/s', progress)
             for name in ('ocean_fields.png', 'ocean_transects.png'):
                 self.assertTrue((root/'ocean_plots'/name).is_file())

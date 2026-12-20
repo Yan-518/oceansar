@@ -333,6 +333,10 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
     cfg_file : str or path-like
         Configuration supplying L2_wavespectrum sublook,
         multilook, Welch averaging, outlier-removal and plotting controls.
+        L2_wavespectrum.window_size specifies the Welch tile support in metres
+        (azimuth, ground range), or a scalar for both axes. Defaults to
+        (2000, 2000) when absent. The shared estimator rounds pixel counts to
+        FFT-friendly sizes and clips them to the available image.
     proc_output_file : str or path-like
         Complex ProcFile SLC with axes (channel, polarization, azimuth, range).
     ocean_file : str or path-like
@@ -342,7 +346,9 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
         by .nc. wxspec is complex with axes (sublook_pair, channel,
         polarization, ky, kx); sublook_mean stores mean intensities with axes
         (sublook, channel, polarization). kx/ky coordinates are cycles/m and
-        channel baselines are in metres.
+        channel baselines are in metres. Attributes record the requested
+        Welch window in metres and the actual rounded/clipped tile support
+        in samples and metres, ordered (azimuth, ground range).
     xvmax : float, optional
         Upper display limit in dB for cross-spectrum magnitude; default 10.
     xvmin : float, optional
@@ -395,6 +401,15 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
     plot_spectrum = cfg.L2_wavespectrum.plot_spectrum
     n_sublook = cfg.L2_wavespectrum.n_sublook
     sublook_weighting = cfg.L2_wavespectrum.sublook_az_weighting
+    try:
+        window_size = np.broadcast_to(np.asarray(
+            getattr(cfg.L2_wavespectrum, 'window_size', (2000., 2000.)),
+            dtype=float), (2,)).copy()
+    except (TypeError, ValueError) as error:
+        raise ValueError('L2_wavespectrum.window_size must be a positive finite '
+                         'scalar or (azimuth, ground range) pair in metres') from error
+    if not np.all(np.isfinite(window_size)) or np.any(window_size <= 0):
+        raise ValueError('L2_wavespectrum.window_size must be positive finite metres')
 
     # PROCESSED DATA
     proc_content = tpio.ProcFile(proc_output_file, 'r')
@@ -582,7 +597,7 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
             for chind in range(sublooks[ind1].shape[0]):
                 kgrg_, kaz_, xspec, tiles = welch_xspec(
                     sublooks[ind1][chind], sublooks[ind2][chind],
-                    imgpar)
+                    imgpar, window_size=window_size)
                 if kgrg is None:
                     kgrg = kgrg_
                     kaz = kaz_
@@ -631,6 +646,12 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
             'azimuth_pixel_spacing': float(delta_az),
             'sublook_count': int(n_sublook),
             'slc_roi_samples': [az_min, az_max, rg_min, rg_max],
+            # The core returns one spectral bin per actual tile pixel.
+            # Record both requested metres and the rounded/clipped support.
+            'welch_window_size_m': window_size.tolist(),
+            'welch_tile_shape_samples': [int(kaz.size), int(kgrg.size)],
+            'welch_tile_extent_m': [float(kaz.size*delta_az),
+                                    float(kgrg.size*delta_rg)],
         })
     xspec_dataset['wxspec'].attrs['long_name'] = (
         'Welch cross-spectrum of sublook intensities')

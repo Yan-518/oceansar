@@ -151,6 +151,13 @@ def set_map_bounds(axis, bounds):
         ticker.set_major_formatter(FormatStrFormatter('%.0f' if hi-lo >= 100 else '%g'))
 
 
+def map_preview(ds, max_samples=384):
+    """Select a display-resolution grid before reading disk-backed maps."""
+    steps = {axis: (ds.sizes[axis] + max_samples - 1) // max_samples
+             for axis in ('azimuth', 'range')}
+    return ds.isel({axis: slice(None, None, step) for axis, step in steps.items() if step > 1})
+
+
 def plot_ati_matrix(ds, plot_path=None, *, show=False, plot_format='png', bounds=None):
     """One matrix per polarization: phase above, coherence below, intensity on diagonal."""
     import matplotlib.pyplot as plt
@@ -160,6 +167,7 @@ def plot_ati_matrix(ds, plot_path=None, *, show=False, plot_format='png', bounds
     channels = list(ds.channel.values)
     nch = len(channels)
     bounds = map_plot_bounds(ds, bounds)
+    ds = map_preview(ds)
     image_aspect = ((bounds['azimuth'][1]-bounds['azimuth'][0]) /
                     (bounds['range'][1]-bounds['range'][0]))
     for pol in ds.polarization.values:
@@ -316,27 +324,35 @@ def plot_ati(ds, plot_path=None, *, show=False, plot_format='png', bounds=None):
     if destination is not None:
         destination.mkdir(parents=True, exist_ok=True)
     bounds = map_plot_bounds(ds, bounds)
+    preview = map_preview(ds)
     lags = list(ds.lag.values) if 'lag_dc' in ds else [None]
     for pol in ds.polarization.values:
         for quantity, suffix, label, unit in (
                 ('dc', 'doppler', 'ATI Doppler frequency', 'Hz'),
                 ('radial_velocity', 'rvel', 'ATI radial velocity', 'm/s')):
             variable = f'lag_{quantity}' if lags[0] is not None else quantity
-            limit = symmetric_limit(ds[variable].sel(polarization=pol))
+            limit = symmetric_limit(preview[variable].sel(polarization=pol))
             for lag in lags:
-                values = ds[variable].sel(polarization=pol)
+                values = preview[variable].sel(polarization=pol)
                 lag_title = ''
                 file_suffix = ''
                 if lag is not None:
                     values = values.sel(lag=lag)
                     lag_title = f' lag {int(lag)} ({int(ds.lag_pair_count.sel(lag=lag))} pairs)'
                     file_suffix = f'_lag{int(lag)}' if len(lags) > 1 else ''
+                mean = ds.get(variable + '_mean')
+                if mean is not None:
+                    mean = mean.sel(polarization=pol)
+                    if lag is not None:
+                        mean = mean.sel(lag=lag)
+                else:
+                    mean = values.mean()
                 figure, axis = plt.subplots(figsize=(8, 5), constrained_layout=True)
-                mesh = axis.pcolormesh(ds.range, ds.azimuth, values,
+                mesh = axis.pcolormesh(preview.range, preview.azimuth, values,
                                        shading='auto', cmap='bwr', vmin=-limit, vmax=limit)
                 figure.colorbar(mesh, ax=axis, label=f'{label} ({unit})')
                 axis.set(xlabel='Ground range offset (m)', ylabel='Azimuth (m)',
-                         title=f'{label} {pol}{lag_title} — mean {float(values.mean()):.2f} {unit}')
+                         title=f'{label} {pol}{lag_title} — mean {float(mean):.2f} {unit}')
                 set_map_bounds(axis, bounds)
                 if destination is not None:
                     figure.savefig(destination / f'ATI_{suffix}_{pol}{pol}{file_suffix}.{plot_format}', dpi=150)
@@ -363,7 +379,7 @@ def plot_comparison(dc, ati, plot_path=None, *, show=False, channel=None, bounds
         channel_label = f' ch{channel}'
     bounds = map_plot_bounds(ati, bounds)
     selection = {axis: slice(*limits) for axis, limits in bounds.items()}
-    dc, ati = dc.sel(**selection), ati.sel(**selection)
+    dc, ati = map_preview(dc.sel(**selection)), map_preview(ati.sel(**selection))
     if any(ds.sizes[axis] == 0 for ds in (dc, ati) for axis in bounds):
         raise ValueError('Shared DC/ATI domain has no output samples')
     destination = Path(plot_path) if plot_path is not None else None

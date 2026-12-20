@@ -148,6 +148,52 @@ class ATIPairTests(unittest.TestCase):
             plot_comparison(dc, ati, show=True)
         self.assertGreater(len(checked), 40)
 
+    def test_disk_backed_maps_match_array_estimator_across_strips(self):
+        import pickle
+        from netCDF4 import Dataset
+        from oceansar import ocs_io
+        from oceansar.radarsim.ati_pairs import ati_pair_coordinates
+        from oceansar.radarsim.ati_product import write_ati_archive, write_ati_product
+
+        correlations, lut, baselines = self.fixture([0., 2., 5.])
+        correlations = np.tile(correlations, (1, 70, 5))
+        rng = np.random.default_rng(42)
+        correlations *= np.exp(1j*rng.normal(scale=.04, size=correlations.shape))
+        correlations[:, 128, 1] = 0.
+        correlations[lut[0, 0, 1, 0], 129, 2] = np.nan
+        intensity = rng.random((len(baselines), 2) + correlations.shape[-2:])
+        interior = (slice(3, -3), slice(1, -1))
+        azimuth = np.arange(correlations.shape[1])[interior[0]]
+        ground_range = np.arange(correlations.shape[2])[interior[1]]
+        args = (lut, baselines, 7500., 5e9, ['hh', 'vv'], azimuth, ground_range)
+        magnitude, phase = np.abs(correlations), np.angle(correlations)
+        rebuilt = magnitude * np.exp(1j*phase)
+        expected = estimate_ati_pairs(rebuilt[(slice(None), *interior)], *args)
+        layout, indices = ati_pair_coordinates(*args, len(correlations))
+        layout = layout.assign_coords(channel=np.arange(len(baselines)), lag=[1, 2])
+        # Normalize the slice bounds as the production processor does.
+        interior = (slice(3, correlations.shape[1]-3), slice(1, correlations.shape[2]-1))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_file = ocs_io.L1bFile(root/'insar.nc', 'w', intensity.shape)
+            for name, values in (('ml_intensity', intensity), ('ml_coherence', magnitude),
+                                 ('ml_phase', phase)):
+                input_file.set(name, values)
+            input_file.close()
+            with Dataset(root/'insar.nc') as source:
+                write_ati_product(root/'ati.nc', layout, indices, source, interior)
+            with xr.open_dataset(root/'ati.nc', engine='netcdf4', cache=False) as actual:
+                self.assertLess(len(pickle.dumps(actual, protocol=5)), 64_000)
+                xr.testing.assert_allclose(actual.drop_vars(['intensity', 'channel']), expected)
+                np.testing.assert_array_equal(actual.intensity, intensity[(Ellipsis, *interior)])
+            write_ati_archive(root/'statistics.npz', {'summary': [42.]}, root/'ati.nc',
+                              {'pair_doppler_hz': 'pair_dc', 'lag_doppler_hz': 'lag_dc'})
+            with np.load(root/'statistics.npz') as stats:
+                np.testing.assert_array_equal(stats['summary'], [42.])
+                np.testing.assert_allclose(stats['pair_doppler_hz'], expected.pair_dc)
+                np.testing.assert_allclose(stats['lag_doppler_hz'], expected.lag_dc)
+
     def test_coherence_scale_padding_and_quantization(self):
         from oceansar.radarsim.doppler_plots import coherence_lower_limit
         for minimum, expected in ((.99, .7), (.95, .7), (.9, .6), (.8, .5), (.25, 0.), (.2, 0.)):

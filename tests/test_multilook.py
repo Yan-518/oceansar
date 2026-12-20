@@ -42,6 +42,21 @@ class MultilookTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 multilook_window([2., 5.], resolution=resolution)
 
+    def test_ati_surface_smoothing_matches_dense_windows_across_strip_edges(self):
+        from oceansar import utils
+        from oceansar.radarsim.ati_processor import _smoothed_blocks
+
+        rng = np.random.default_rng(13)
+        values = rng.normal(size=(2081, 19))
+        for window in ('flat', 'hanning'):
+            for counts in ((14, 8), (15, 9)):
+                expected = utils.smooth(
+                    utils.smooth(values, counts[1], axis=1, window=window),
+                    counts[0], axis=0, window=window)
+                actual = np.concatenate([smoothed for _, _, smoothed in
+                    _smoothed_blocks(values.__getitem__, values.shape[0], counts, window)])
+                np.testing.assert_allclose(actual, expected, atol=1e-12)
+
     def test_insar_to_ati_resolution_metadata(self):
         class Surface:
             dx = dy = 5.

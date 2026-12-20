@@ -121,8 +121,9 @@ class SARSystemErrorTests(unittest.TestCase):
 
     def test_entrypoints_focus_system_file_and_delete_it_after_success(self):
         calls = []
-        def focus(config, raw_path, output):
+        def focus(config, raw_path, output, **kwargs):
             calls.append('focus')
+            self.assertEqual(kwargs.get('plot_show', False), entrypoint == 'notebook')
             self.assertEqual(Path(raw_path), self.system)
             self.assertTrue(self.system.exists())
             with Dataset(raw_path) as f:
@@ -137,7 +138,7 @@ class SARSystemErrorTests(unittest.TestCase):
         self.assertEqual(calls, ['focus', 'focus'])
 
     def test_entrypoints_retain_system_file_when_focusing_fails(self):
-        def fail(*args):
+        def fail(*args, **kwargs):
             raise RuntimeError('focus failed')
         for entrypoint in ('simulator', 'notebook'):
             with self.subTest(entrypoint=entrypoint), \

@@ -18,6 +18,79 @@ def uwphase(phasor):
     return np.angle(phasor * np.exp(-1j * reference)) + reference
 
 
+def ati_pair_coordinates(coh_lut, baselines, v_orbit, f0, polarizations,
+                         azimuth, ground_range, interferogram_count):
+    """Validate acquisition metadata and map each pair and polarization to its input plane."""
+    baselines = np.asarray(baselines, dtype=float)
+    if baselines.ndim != 1 or len(baselines) < 2 or not np.all(np.isfinite(baselines)):
+        raise ValueError('ATI requires finite baselines for at least two channels')
+    if not np.isfinite(v_orbit) or v_orbit <= 0 or not np.isfinite(f0) or f0 <= 0:
+        raise ValueError('ATI requires positive finite v_orbit and f0')
+    lut = np.asarray(coh_lut)
+    nch, npol = len(baselines), len(polarizations)
+    if lut.shape != (nch, npol, nch, npol):
+        raise ValueError('InSAR coherence LUT dimensions do not match channels/polarizations')
+    pairs = [(i, j) for i in range(nch) for j in range(i+1, nch)]
+    indices = np.array([[lut[i, p, j, p] for p in range(npol)] for i, j in pairs], dtype=int)
+    for (i, j), selected in zip(pairs, indices):
+        if np.any((selected < 0) | (selected >= interferogram_count)):
+            raise ValueError(f'InSAR LUT is missing same-polarization pair {i}-{j}')
+    times = np.array([(baselines[j]-baselines[i])/(2*v_orbit) for i, j in pairs])
+    if np.any(times == 0):
+        raise ValueError('ATI pairs require nonzero along-track time separations')
+    ds = xr.Dataset(
+        coords={
+            'pair': [f'{i}-{j}' for i, j in pairs],
+            'polarization': polarizations, 'azimuth': azimuth, 'range': ground_range,
+            'channel_start': ('pair', [i for i, j in pairs]),
+            'channel_end': ('pair', [j for i, j in pairs]),
+            'antenna_lag': ('pair', [j-i for i, j in pairs]),
+            'baseline_m': ('pair', [baselines[j]-baselines[i] for i, j in pairs]),
+            'time_separation_s': ('pair', times),
+            'ambiguity_period_hz': ('pair', 1/np.abs(times)),
+        },
+        attrs={
+            'input_f0': float(f0), 'input_v_orbit': float(v_orbit),
+            'reference_pair': '0-1', 'ati_time_separation_s': float(times[0]),
+            'doppler_velocity_convention': 'v_r = -c * f_D / (2 * f0)',
+            'lag_definition': 'channel_end - channel_start',
+            'lag_averaging': 'equal-weight finite pair estimates per pixel after time-separation conversion',
+            'ambiguity_resolution': 'local modal phase only; no cross-lag ambiguity resolution',
+        },
+    )
+    for axis in ('azimuth', 'range'):
+        ds[axis].attrs.update(units='m', long_name=f'{axis} window centre')
+    ds.time_separation_s.attrs['units'] = 's'
+    ds.baseline_m.attrs['units'] = 'm'
+    ds.ambiguity_period_hz.attrs['units'] = 'Hz'
+    return ds, indices
+
+
+def ati_pair_maps(coherence, time_separation, f0):
+    """Estimate one pair and polarization with its own modal phase reference."""
+    values = np.ma.asarray(coherence).filled(np.nan)
+    values = np.where(np.isfinite(values) & (np.abs(values) > 0), values, np.nan+0j)
+    phase = uwphase(values)
+    frequency = phase / (2*np.pi*time_separation)
+    velocity = -c*frequency/(2*f0)
+    return phase, frequency, velocity, np.abs(values)
+
+
+def ati_map_attributes(name):
+    """Units and statistics shared by the streaming and array estimators."""
+    attrs = {}
+    if 'radial_velocity' in name:
+        attrs['units'] = 'm/s'
+    elif name == 'dc' or '_dc' in name or name in ('dc_mean', 'dc_std'):
+        attrs['units'] = 'Hz'
+    elif 'phase' in name:
+        attrs['units'] = 'rad'
+    if name.endswith('_std'):
+        attrs['statistic'] = (
+            'Population spatial standard deviation of finite local map estimates (ddof=0)')
+    return attrs
+
+
 def estimate_ati_pairs(coherences, coh_lut, baselines, v_orbit, f0,
                        polarizations, azimuth, ground_range):
     """Convert all same-polarization antenna pairs to Doppler and average by lag.
@@ -64,52 +137,21 @@ def estimate_ati_pairs(coherences, coh_lut, baselines, v_orbit, f0,
     Velocity is -c * Doppler / (2*f0). Lag is the channel-index difference;
     lag maps equally average finite pair estimates after conversion to Hz.
     """
-    baselines = np.asarray(baselines, dtype=float)
-    if baselines.ndim != 1 or len(baselines) < 2 or not np.all(np.isfinite(baselines)):
-        raise ValueError('ATI requires finite baselines for at least two channels')
-    if not np.isfinite(v_orbit) or v_orbit <= 0 or not np.isfinite(f0) or f0 <= 0:
-        raise ValueError('ATI requires positive finite v_orbit and f0')
-    coherences = np.ma.asarray(coherences).filled(np.nan)
-    lut = np.asarray(coh_lut)
-    nch, npol = len(baselines), len(polarizations)
-    if lut.shape != (nch, npol, nch, npol):
-        raise ValueError('InSAR coherence LUT dimensions do not match channels/polarizations')
-    pairs = [(i, j) for i in range(nch) for j in range(i+1, nch)]
-    times = np.array([(baselines[j]-baselines[i])/(2*v_orbit) for i, j in pairs])
-    if np.any(times == 0):
-        raise ValueError('ATI pairs require nonzero along-track time separations')
-    phases, selected_coherences = [], []
-    for i, j in pairs:
-        indices = [int(lut[i, p, j, p]) for p in range(npol)]
-        if any(index < 0 or index >= len(coherences) for index in indices):
-            raise ValueError(f'InSAR LUT is missing same-polarization pair {i}-{j}')
-        selected = coherences[indices]
-        selected = np.where(np.isfinite(selected) & (np.abs(selected) > 0), selected, np.nan+0j)
-        phases.append(np.array([uwphase(values) for values in selected]))
-        selected_coherences.append(np.abs(selected))
-    phases = np.array(phases)
-    frequency = phases / (2*np.pi*times[:, None, None, None])
-    velocity = -c*frequency/(2*f0)
+    ds, indices = ati_pair_coordinates(
+        coh_lut, baselines, v_orbit, f0, polarizations, azimuth, ground_range, len(coherences))
     dims = ('pair', 'polarization', 'azimuth', 'range')
-    ds = xr.Dataset({
-        'pair_phase': (dims, phases),
-        'pair_dc': (dims, frequency),
-        'pair_radial_velocity': (dims, velocity),
-        'pair_coherence': (dims, np.array(selected_coherences)),
-    }, coords={'pair': [f'{i}-{j}' for i, j in pairs],
-               'polarization': polarizations, 'azimuth': azimuth, 'range': ground_range,
-               'channel_start': ('pair', [i for i, j in pairs]),
-               'channel_end': ('pair', [j for i, j in pairs]),
-               'antenna_lag': ('pair', [j-i for i, j in pairs]),
-               'baseline_m': ('pair', [baselines[j]-baselines[i] for i, j in pairs]),
-               'time_separation_s': ('pair', times),
-               'ambiguity_period_hz': ('pair', 1/np.abs(times))},
-       attrs={'input_f0': float(f0), 'input_v_orbit': float(v_orbit),
-              'reference_pair': '0-1', 'ati_time_separation_s': float(times[0]),
-              'doppler_velocity_convention': 'v_r = -c * f_D / (2 * f0)',
-              'lag_definition': 'channel_end - channel_start',
-              'lag_averaging': 'equal-weight finite pair estimates per pixel after time-separation conversion',
-              'ambiguity_resolution': 'local modal phase only; no cross-lag ambiguity resolution'})
+    names = ('phase', 'dc', 'radial_velocity', 'coherence')
+    maps = {}
+    shape = indices.shape + (len(azimuth), len(ground_range))
+    for (pair, pol), index in np.ndenumerate(indices):
+        planes = ati_pair_maps(coherences[index], ds.time_separation_s.values[pair], f0)
+        if not maps:
+            maps = {name: np.empty(shape, dtype=plane.dtype) for name, plane in zip(names, planes)}
+        for name, plane in zip(names, planes):
+            maps[name][pair, pol] = plane
+    for name, values in maps.items():
+        ds[f'pair_{name}'] = (dims, values)
+    nch = len(baselines)
     lag_maps = []
     for lag in range(1, nch):
         indices = np.flatnonzero(ds.antenna_lag.values == lag)
@@ -133,17 +175,5 @@ def estimate_ati_pairs(coherences, coh_lut, baselines, v_orbit, f0,
     ds['dc_std'] = ds.pair_dc_std.isel(pair=0, drop=True)
     ds['radial_velocity_std'] = ds.pair_radial_velocity_std.isel(pair=0, drop=True)
     for name in ds.data_vars:
-        if 'radial_velocity' in name:
-            ds[name].attrs['units'] = 'm/s'
-        elif name == 'dc' or '_dc' in name or name in ('dc_mean', 'dc_std'):
-            ds[name].attrs['units'] = 'Hz'
-        elif 'phase' in name:
-            ds[name].attrs['units'] = 'rad'
-        if name.endswith('_std'):
-            ds[name].attrs['statistic'] = 'Population spatial standard deviation of finite local map estimates (ddof=0)'
-    for axis in ('azimuth', 'range'):
-        ds[axis].attrs.update(units='m', long_name=f'{axis} window centre')
-    ds.time_separation_s.attrs['units'] = 's'
-    ds.baseline_m.attrs['units'] = 'm'
-    ds.ambiguity_period_hz.attrs['units'] = 'Hz'
+        ds[name].attrs.update(ati_map_attributes(name))
     return ds

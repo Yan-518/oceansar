@@ -9,6 +9,9 @@ from oceansar.sar_l1.sar_processor import (
     scansar_hybrid_deramp_frequency,
     scansar_hybrid_deramp_phase,
     geohistory_doppler_sine,
+    processing_antenna_pattern,
+    compensate_azimuth_antenna,
+    processing_azimuth_fft_size,
 )
 
 
@@ -39,6 +42,37 @@ class ScanSARDerampTests(unittest.TestCase):
         derivative = (scansar_hybrid_deramp_phase(times+step, *args)
                       - scansar_hybrid_deramp_phase(times-step, *args)) / (4*np.pi*step)
         np.testing.assert_allclose(derivative, expected, atol=1e-7)
+
+    def test_fft_override_changes_sampling_only_and_cannot_truncate_support(self):
+        cfg=SimpleNamespace(processing=SimpleNamespace())
+        self.assertEqual(processing_azimuth_fft_size(cfg,2018,2048),2048)
+        cfg.processing.azimuth_fft_size=4096
+        self.assertEqual(processing_azimuth_fft_size(cfg,2018,2048),4096)
+        for value in (True,1024,4096.5,float('nan')):
+            cfg.processing.azimuth_fft_size=value
+            with self.assertRaises(ValueError):processing_azimuth_fft_size(cfg,2018,2048)
+
+    def test_disabled_equalization_preserves_field_and_model_power(self):
+        from unittest.mock import patch
+        from oceansar.radarsim.scansar_dc import _antenna_model
+        cfg=SimpleNamespace(processing=SimpleNamespace(antenna_equalization=False),
+            sar=SimpleNamespace(f0=1.2575e9), mode=SimpleNamespace(),
+            tx_ant=SimpleNamespace(La=11.,Le=1.,Na=1,Ne=1,type_a='sinc',type_e='sinc'),
+            rx_ant=SimpleNamespace(La=2.2,Le=1.,Na=1,Ne=1,type_a='sinc',type_e='sinc'))
+        f=np.arange(-3.,4.)
+        with patch('oceansar.sar_l1.sar_processor.geohistory_doppler_sine',return_value=f*.01):
+            power, inverse=_antenna_model(cfg,None,0.,f,1.2575e9)
+            cfg.processing.antenna_equalization=True
+            original_power, original_inverse=_antenna_model(cfg,None,0.,f,1.2575e9)
+        np.testing.assert_array_equal(power,original_power)
+        np.testing.assert_array_equal(inverse,np.ones_like(f))
+        self.assertFalse(np.allclose(inverse,original_inverse))
+        data=np.ones((1,len(f),2),complex)*(1+2j)
+        cfg.processing.antenna_equalization=False
+        effective=processing_antenna_pattern(cfg,np.sqrt(power))
+        np.testing.assert_array_equal(compensate_azimuth_antenna(data,effective),data)
+        del cfg.processing.antenna_equalization
+        np.testing.assert_array_equal(processing_antenna_pattern(cfg,np.sqrt(power)),np.sqrt(power))
 
     def phase(self, size, start_time, prf):
         return scansar_deramp_phase(
