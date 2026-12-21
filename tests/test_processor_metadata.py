@@ -15,6 +15,7 @@ from scipy import fft as sp_fft
 
 from oceansar import constants, ocs_io
 from oceansar.ocs_io import product_metadata as metadata
+from oceansar.ocs_io.sar_config import resolve_acquisition
 from oceansar.radarsim.antenna_model import SarAntenna
 from oceansar.radarsim.sar_system_errors import sar_system_errors
 from oceansar.radarsim.scansar_dc import scansar_response_model
@@ -23,7 +24,9 @@ from oceansar.radarsim.ati_processor import ati_process
 from oceansar.radarsim.dc_processor import dc_process
 from oceansar.radarsim.L2_wavespectrum import l2_wavespectrum
 from oceansar.radarsim.xspec_compression import load_compressed_xspec
-from oceansar.sar_l1.sar_processor import azimuth_common_band_filter, sar_focus, scene_coordinates
+from oceansar.sar_l1.sar_processor import (
+    azimuth_common_band_filter, make_geohistory, point_target_geometry, sar_focus, scene_coordinates,
+)
 
 
 class CommonBandTests(unittest.TestCase):
@@ -70,6 +73,9 @@ class ProductHeaderTests(unittest.TestCase):
         self.root = Path(temporary.name)
         example = Path(__file__).resolve().parents[1]/'par/sim_example_rosel.cfg'
         self.cfg = ocs_io.ConfigFile(str(example))
+        self.cfg.mode.definition = 'RWV'
+        resolve_acquisition(self.cfg)
+        self.cfg.processing.azimuth_output_decimation = 1
         self.cfg.sim.memory_limit_gib = 0
         self.cfg.sim.nworkers = 1
         self.cfg.sim.add_point_target = False
@@ -152,6 +158,70 @@ class ProductHeaderTests(unittest.TestCase):
             np.testing.assert_allclose(b['scansar_burst_doppler_bandwidth'][:], burst_bandwidth)
             np.testing.assert_allclose(b['scansar_doppler_bandwidth_margin'][:],
                                        burst_bandwidth - b.processed_doppler_bandwidth_hz)
+
+    def test_decimation_keeps_focusing_grid_and_updates_slc_sampling(self):
+        full = self.focus('baseline.cfg', 'full.nc')
+        self.cfg.processing.azimuth_output_decimation = 3
+        self.cfg.save(str(self.root/'decimated.cfg'))
+        decimated = self.focus('decimated.cfg', 'decimated.nc')
+
+        with Dataset(full) as a, Dataset(decimated) as b:
+            self.assertEqual(metadata.azimuth_sampling(b), 1378.)
+            self.assertEqual(metadata.scalar(b, 'prf'), 1378.)
+            self.assertEqual(b.azimuth_focusing_sample_rate_hz, 4134.)
+            self.assertEqual(b.azimuth_fft_size, a.azimuth_fft_size)
+            self.assertEqual(b.dc_burst_start_s, a.dc_burst_start_s)
+            self.assertEqual(b.dc_burst_stop_s, a.dc_burst_stop_s)
+            self.assertEqual(metadata.scalar(a, 'az0'), metadata.scalar(b, 'az0'))
+            np.testing.assert_array_equal(a['slc_r'][:, :, ::3, :], b['slc_r'][:])
+            np.testing.assert_array_equal(a['slc_i'][:, :, ::3, :], b['slc_i'][:])
+            np.testing.assert_allclose(a['sin_az'][::3], b['sin_az'][:], atol=1e-14)
+            np.testing.assert_array_equal(a['dc_processing_frequency'][:], b['dc_processing_frequency'][:])
+
+        reader = ocs_io.ProcFile(decimated, 'r')
+        try:
+            response = scansar_response_model(None, reader)
+            self.assertEqual(response['fs'], 1378.)
+            self.assertEqual(response['processing_fs'], 4134.)
+        finally:
+            reader.close()
+
+    def test_scansar_output_decimation_rejects_aliasing(self):
+        for factor, reramp, message in ((7, False, 'must exceed the processed Doppler bandwidth'),
+                                        (3, True, 'requires processing.reramp=False')):
+            with self.subTest(factor=factor, reramp=reramp):
+                self.cfg.processing.azimuth_output_decimation = factor
+                self.cfg.processing.reramp = reramp
+                self.cfg.save(str(self.root/'invalid.cfg'))
+                with self.assertRaisesRegex(ValueError, message):
+                    self.focus('invalid.cfg')
+
+    def test_decimated_point_target_plot_uses_shared_scene_coordinates(self):
+        self.cfg.sim.add_point_target = True
+        self.cfg.processing.azimuth_output_decimation = 3
+        self.cfg.save(str(self.root/'targets.cfg'))
+        with Dataset(self.raw, 'a') as raw:
+            cfg = metadata.focusing_configuration(self.cfg, raw)
+            incidence = np.deg2rad(cfg.mode.inc_angle)
+            _, look, _ = next(target for target in point_target_geometry(cfg, incidence)
+                              if target[0] == 'center')
+            raw['sr0'][...] = make_geohistory(cfg, incidence).sr_spl(look, 0).item() - 20.
+            raw.reconstruction_phase_reference_baselines = json.dumps([1.1, 6.6])
+
+        with patch('oceansar.sar_l1.sar_processor.plot_point_target_azimuth_grid') as plot, \
+             patch('oceansar.sar_l1.sar_processor.plot_scansar_doppler_bandwidth'):
+            slc = self.focus('targets.cfg', 'targets.nc', plot_show=True)
+        self.assertEqual(plot.call_count, 2)
+        targets = []
+        for call in plot.call_args_list:
+            _, coordinates, _, sample_rate, *_ = call.args
+            self.assertEqual(sample_rate, 1378.)
+            self.assertAlmostEqual(call.kwargs['span'] / sample_rate, 8 / 643.)
+            self.assertTrue(any(name == 'center' for name, _, _ in coordinates))
+            targets.append(coordinates)
+        self.assertEqual(targets[0], targets[1])
+        with Dataset(slc) as data:
+            np.testing.assert_array_equal(data['b_ati'][:], [0., 2.2])
 
     def test_scansar_image_extent_uses_header_and_short_scene_override(self):
         # A smaller acquired image than the simulated scene: current config
@@ -255,6 +325,12 @@ class ProductHeaderTests(unittest.TestCase):
             self.assertEqual(dataset.fft_workers,2)
 
     def test_actual_rate_reaches_noise_dc_insar_ati_and_cross_spectra(self):
+        reconstruction_groups = json.dumps([[0], [1, 2]])
+        reconstruction_references = json.dumps([0., 0.])
+        with Dataset(self.raw, 'a') as raw:
+            raw.reconstruction_channel_groups = reconstruction_groups
+            raw.reconstruction_phase_reference_baselines = reconstruction_references
+            raw.azimuth_coregistered = 1
         system = self.root/'system.nc'
         sar_system_errors(str(self.root/'stale.cfg'),self.raw,system)
         with Dataset(system) as source:
@@ -271,18 +347,33 @@ class ProductHeaderTests(unittest.TestCase):
         downstream = copy.deepcopy(self.stale)
         downstream.RWV.proc_bw[0] = 80.
         downstream.insar.plot_proc_ampl = True
+        downstream.insar.plot_coh = True
         downstream.L2_wavespectrum.plot_proc_ampl = True
         downstream.L2_wavespectrum.plot_spectrum = True
+        downstream.L2_wavespectrum.n_sublook = 3
         downstream.save(str(self.root/'downstream.cfg'))
+        phases = []
+
+        def capture_phase():
+            axis = plt.gcf().axes[0]
+            if axis.get_title() == 'InSAR Phase':
+                phases.append(axis.images[0])
+
         with patch('oceansar.radarsim.insar_processor.OceanSurface',Surface), \
-             patch('matplotlib.pyplot.show') as show, contextlib.redirect_stdout(io.StringIO()):
+             patch('matplotlib.pyplot.show', side_effect=capture_phase) as show, \
+             contextlib.redirect_stdout(io.StringIO()):
             insar_process(str(self.root/'downstream.cfg'),str(slc),'unused',str(self.root/'insar.nc'))
-        self.assertEqual(show.call_count,2)
+        self.assertEqual(show.call_count,4)
+        self.assertEqual(len(phases),1)
+        self.assertEqual(phases[0].get_cmap().name, 'bwr')
+        self.assertAlmostEqual(sum(phases[0].get_clim()), 0.)
         self.assertFalse(plt.get_fignums())
         with Dataset(self.root/'insar.nc') as insar:
             self.assertEqual(metadata.azimuth_sampling(insar),4134.)
             self.assertEqual(metadata.scalar(insar,'prf'),1378.)
             self.assertEqual(insar.acquisition_mode,'scansar')
+            self.assertEqual(insar.reconstruction_phase_reference_baselines, reconstruction_references)
+            self.assertEqual(insar.azimuth_coregistered, 1)
         with patch('oceansar.radarsim.ati_processor.OceanSurface',Surface), \
              contextlib.redirect_stdout(io.StringIO()):
             ati = ati_process(str(self.root/'stale.cfg'),str(self.root/'insar.nc'),
@@ -292,13 +383,15 @@ class ProductHeaderTests(unittest.TestCase):
         with patch('oceansar.radarsim.L2_wavespectrum.OceanSurface',Surface), \
              patch('matplotlib.pyplot.show') as show, contextlib.redirect_stdout(io.StringIO()):
             l2_wavespectrum(str(self.root/'downstream.cfg'),str(slc),'unused',str(self.root/'xspec.nc'))
-        self.assertEqual(show.call_count,5)
+        self.assertEqual(show.call_count,8)
         self.assertFalse(plt.get_fignums())
         self.assertFalse(list(self.root.rglob('*.png')))
         spectrum = load_compressed_xspec(self.root/'xspec.nc')
         self.assertEqual(spectrum.attrs['az_sampling'],4134.)
         self.assertEqual(spectrum.attrs['prf'],1378.)
         self.assertEqual(spectrum.attrs['processed_doppler_bandwidth_hz'],643.)
+        self.assertEqual(spectrum.attrs['reconstruction_channel_groups'], reconstruction_groups)
+        self.assertEqual(spectrum.attrs['reconstruction_phase_reference_baselines'], reconstruction_references)
         self.assertEqual(spectrum.polarization.values.tolist(),['vv'])
         self.assertAlmostEqual(spectrum.attrs['azimuth_pixel_spacing'],6829.444/4134.)
         self.assertTrue(np.isfinite(spectrum.wxspec).all())

@@ -1,7 +1,7 @@
 """Shared point-target placement on the simulated surface grid."""
 import numpy as np
 
-from oceansar.ocs_io.sar_config import selected
+from oceansar.ocs_io.sar_config import selected, subswath_index
 from oceansar.utils import geometry
 
 
@@ -20,7 +20,7 @@ def point_target_indices(cfg, x, y):
         ylo, yhi = max(ylo, -length/2), min(yhi, length/2)
     definition = getattr(cfg, (getattr(cfg.mode, 'definition', None) or ''), cfg.mode)
     if hasattr(definition, 'inc_near') and hasattr(definition, 'inc_far'):
-        index = int(getattr(cfg.mode, 'subswath', 0))
+        index = subswath_index(cfg.mode)
         near = selected(definition.inc_near, index, 'inc_near')
         far = selected(definition.inc_far, index, 'inc_far')
         gr0 = geometry.inc_to_gr(np.deg2rad(cfg.mode.inc_angle), cfg.orbit.Horb)

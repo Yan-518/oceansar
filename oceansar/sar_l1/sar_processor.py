@@ -408,7 +408,7 @@ def plot_point_target_azimuth_grid(data, expected_targets, channel,
             (target_name, channel, peak_az, peak_rg))
 
     for ax in axs[-1, :]:
-        ax.set_xlabel('Azimuth offset [original samples]')
+        ax.set_xlabel('Azimuth offset from scene target [SLC samples]')
     for ax in axs[:, 0]:
         ax.set_ylabel('Normalized amplitude')
     handles, labels = axs[0, 0].get_legend_handles_labels()
@@ -1040,6 +1040,8 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
     receiver noise or delete its input. The caller orchestrates those steps.
     ScanSAR processing.reramp selects whether to restore the azimuth phase
     ramp after deramped focusing; the stored phase reference matters for DC.
+    processing.azimuth_output_decimation optionally reduces the filtered SLC
+    sample rate by an integer factor. Decimated ScanSAR output stays deramped.
     ScanSAR SLCs also store burst timing, Doppler bandwidth by range, and
     the selected deramp model for downstream Doppler sensitivity correction.
     The acquired mode image_length (metres) caps the ScanSAR output extent.
@@ -1064,6 +1066,12 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
             or not np.isfinite(workers) or int(workers) != workers or workers < 1):
         raise ValueError('sim.nworkers must be a positive integer')
     workers = int(workers)
+    decimation = getattr(cfg.processing, 'azimuth_output_decimation', 1)
+    if (isinstance(decimation, (bool, np.bool_))
+            or not isinstance(decimation, (int, float, np.integer, np.floating))
+            or not np.isfinite(decimation) or decimation < 1 or int(decimation) != decimation):
+        raise ValueError('processing.azimuth_output_decimation must be a positive integer')
+    decimation = int(decimation)
 
     # PROCESSING
     az_weighting = cfg.processing.az_weighting
@@ -1113,6 +1121,10 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
         inc_angle = metadata.scalar(raw_file.__file__, 'inc_angle')
         b_ati = raw_file.get('b_ati')
         b_xti = raw_file.get('b_xti')
+        reconstruction_metadata = {name: raw_file.__file__.getncattr(name) for name in (
+            'reconstruction_channel_groups', 'reconstruction_phase_reference_baselines',
+            'azimuth_coregistered')
+            if name in raw_file.__file__.ncattrs()}
         for name, baseline in (('b_ati', b_ati), ('b_xti', b_xti)):
             if (np.ma.is_masked(baseline) or np.shape(baseline) != (num_ch,)
                     or not np.isfinite(baseline).all()):
@@ -1168,6 +1180,12 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
                 or not np.isfinite(hybrid_threshold) or hybrid_threshold < 1.):
             raise ValueError('processing.scansar_hybrid_min_bandwidth_ratio must be finite and at least 1')
     processed_bandwidth = float(min(doppler_bw, prf))
+    output_sampling = prf / decimation
+    if decimation > 1:
+        if operation_mode == 'scansar' and reramp:
+            raise ValueError('ScanSAR output decimation requires processing.reramp=False')
+        if output_sampling <= processed_bandwidth:
+            raise ValueError('Decimated azimuth sampling must exceed the processed Doppler bandwidth')
     inc_angle_rad = np.asarray(np.deg2rad(inc_angle)).item()
     ghist = make_geohistory(cfg, inc_angle_rad)
     v_eff = estimate_effective_velocity(cfg, inc_angle_rad, ghist=ghist)
@@ -1272,9 +1290,10 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
             print(
                 "ScanSAR azimuth grid: %d burst samples, "
                 "%d nominal filter samples (min |Ka| %.3f Hz/s), "
-                "%d FFT samples, %d output samples; %d FFT workers"
+                "%d FFT samples, %d output samples at %.3f Hz; %d FFT workers"
                 % (az_size_orig, filter_samples, minimum_doppler_rate,
-                   az_size, output_az_size, workers))
+                   az_size, (output_az_size + decimation - 1)//decimation,
+                   output_sampling, workers))
 
         # RCMC Correction
         print('Applying RCMC correction... [Channel %d/%d]' % (ch + 1, num_ch))
@@ -1389,6 +1408,10 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
                 :,
             ]
             output_az0 = az0 + n_val_az_2 * v_ground / prf
+        if decimation > 1:
+            # The common-band filter already limits the spectrum to the new
+            # Nyquist interval. Copy out of the padded high-rate work array.
+            data = data[:, ::decimation, :].copy()
         if add_point_target and (plot_save or plot_show):
             expected_targets = []
             for target_name, target_look, target_y in point_targets:
@@ -1404,7 +1427,8 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
                         elapsed, geometry_time, v_ground)
                 target_sr += range_shift
                 expected_az = (
-                    (target_y + az_shift - output_az0)*prf/v_ground)
+                    (target_y + az_shift - output_az0)
+                    * output_sampling / v_ground)
                 expected_rg = (target_sr - sr0)*2*rg_sampling/const.c
                 if (0 <= expected_az < data.shape[1]
                         and 0 <= expected_rg < data.shape[2]):
@@ -1413,13 +1437,15 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
                 else:
                     print('Skipping point target outside retained SLC: ' + target_name)
             if expected_targets:
+                # Show four nominal resolution intervals on either side of the peak.
                 plot_point_target_azimuth_grid(
-                    data, expected_targets, ch, prf, plot_path, plot_format,
+                    data, expected_targets, ch, output_sampling, plot_path, plot_format,
+                    span=8 * output_sampling / processed_bandwidth,
                     plot_save=plot_save, plot_show=plot_show)
         if plot_image_valid:
             plt.figure()
             range_step = const.c/(2*rg_sampling)
-            azimuth_step = v_ground/prf
+            azimuth_step = v_ground/output_sampling
             plt.imshow(np.abs(data[0]), origin='lower', vmin=0, vmax=np.max(np.abs(data)),
                        extent=[-.5*range_step, (rg_size_orig-.5)*range_step,
                                output_az0-.5*azimuth_step,
@@ -1438,7 +1464,7 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
     slc = np.array(slc, dtype=complex)
     print("Shape of SLC: " + str(slc.shape), flush=True)
     output_azimuth = (
-        output_az0 + np.arange(slc.shape[2]) * v_ground/prf)
+        output_az0 + np.arange(slc.shape[2]) * v_ground/output_sampling)
     output_sin_az = geohistory_azimuth_sine(
         ghist, look_focus, output_azimuth, v_ground)
     proc_file = tpio.ProcFile(output_file, 'w', slc.shape)
@@ -1448,10 +1474,11 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
     proc_file.set('num_ch', num_ch)
     proc_file.set('ant_L', antennas.tx.La)
     antennas.save(proc_file.__file__)
+    proc_file.__file__.setncatts(reconstruction_metadata)
     if cumulative_channel_counts is not None:
         proc_file.__file__.cumulative_channel_counts = json.dumps(
             cumulative_channel_counts)
-    metadata.write_sampling(proc_file.__file__, prf, acquisition_prf)
+    metadata.write_sampling(proc_file.__file__, output_sampling, acquisition_prf)
     metadata.write_geometry(proc_file.__file__, cfg, labels)
     proc_file.__file__.processed_doppler_bandwidth_hz = processed_bandwidth
     proc_file.set('v_ground', v_ground)
@@ -1469,6 +1496,8 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
     proc_file.__file__.azimuth_focusing_filter_samples = int(filter_samples)
     proc_file.__file__.azimuth_doppler_rate_min_hz_per_s = float(minimum_doppler_rate)
     proc_file.__file__.azimuth_focusing_bandwidth_hz = float(focusing_bandwidth)
+    proc_file.__file__.azimuth_focusing_sample_rate_hz = float(prf)
+    proc_file.__file__.azimuth_output_decimation = decimation
     proc_file.__file__.range_fft_size = int(rg_size)
     proc_file.__file__.range_fft_minimum_size = int(minimum_rg_size)
     proc_file.__file__.range_migration_guard_samples = int(range_guard)
@@ -1478,7 +1507,7 @@ def sar_focus(cfg_file, raw_output_file, output_file, *, plot_show=False):
         proc_file.__file__.scansar_min_burst_to_processed_bandwidth_ratio = min_bandwidth_ratio
         proc_file.__file__.scansar_full_image = int(getattr(
             cfg.processing, 'scansar_full_image', False))
-        proc_file.__file__.output_azimuth_length_m = slc.shape[2]*v_ground/prf
+        proc_file.__file__.output_azimuth_length_m = slc.shape[2]*v_ground/output_sampling
         proc_file.__file__.azimuth_fft_size = int(az_size)
         proc_file.__file__.azimuth_fft_minimum_size = int(minimum_az_size)
         proc_file.__file__.azimuth_zero_padding_samples = np.array(

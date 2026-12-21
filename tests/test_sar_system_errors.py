@@ -1,9 +1,8 @@
 import ast
 import contextlib
 import json
-import os
-from types import SimpleNamespace
 import io
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -13,7 +12,8 @@ import numpy as np
 from netCDF4 import Dataset
 
 from oceansar import ocs_io
-from oceansar.radarsim.sar_system_errors import sar_system_errors, validate_raw_paths
+from oceansar.radarsim import oceansar_sarsim
+from oceansar.radarsim.sar_system_errors import sar_system_errors
 
 
 class SARSystemErrorTests(unittest.TestCase):
@@ -94,30 +94,30 @@ class SARSystemErrorTests(unittest.TestCase):
         self.assertFalse(self.system.exists())
 
     def run_entrypoint(self, entrypoint, focus, enabled=True):
-        if entrypoint == 'simulator':
-            from oceansar.radarsim.oceansar_sarsim import sarsim
-            text = self.cfg.read_text().replace('proc_run=False', 'proc_run=True')
-            if not enabled:
-                text = text.replace('proc_run=True', 'proc_run=False')
-            self.cfg.write_text(text)
-            with patch('oceansar.radarsim.oceansar_sarsim.sar_focus', side_effect=focus):
-                sarsim(str(self.cfg))
-        else:
-            # Execute the notebook's actual orchestration block without running
+        text = self.cfg.read_text().replace('proc_run=False', f'proc_run={enabled}')
+        self.cfg.write_text(text)
+        with patch.object(oceansar_sarsim, 'sar_focus', side_effect=focus):
+            if entrypoint == 'simulator':
+                oceansar_sarsim.sarsim(str(self.cfg))
+                return
+            # Execute the notebook's raw preparation and Level-1 stages without running
             # its interactive setup, raw generator or downstream analysis cells.
             notebook = Path(__file__).resolve().parents[1]/'Notebooks'/'sarsim.ipynb'
             cells = json.loads(notebook.read_text())['cells']
             source = next(''.join(c['source']) for c in cells
                           if c['cell_type'] == 'code' and 'if do_focus:' in ''.join(c['source']))
-            block = next(node for node in ast.parse(source).body
-                         if isinstance(node, ast.If) and isinstance(node.test, ast.Name)
-                         and node.test.id == 'do_focus')
-            code = compile(ast.Module(body=[block], type_ignores=[]), str(notebook), 'exec')
-            exec(code, {'do_focus': enabled, 'cfg': SimpleNamespace(cfg_file_name=str(self.cfg)),
+            blocks = [node for node in ast.parse(source).body
+                      if isinstance(node, ast.If) and isinstance(node.test, ast.Name)
+                      and node.test.id == 'do_focus']
+            code = compile(ast.Module(body=blocks, type_ignores=[]), str(notebook), 'exec')
+            cfg = ocs_io.ConfigFile(str(self.cfg))
+            exec(code, {'do_focus': cfg.sim.proc_run, 'cfg': cfg,
                         'raw_file': str(self.ideal), 'sys_raw_file': str(self.system),
-                        'slc_file': str(self.root/'slc.nc'), 'os': os,
-                        'sar_system_errors': sar_system_errors, 'sar_focus': focus,
-                        'validate_raw_paths': validate_raw_paths})
+                        'slc_file': str(self.root/cfg.sim.proc_file),
+                        'os': os, 'validate_raw_paths': oceansar_sarsim.validate_raw_paths,
+                        'sar_system_errors': oceansar_sarsim.sar_system_errors,
+                        'raw_reconstr': oceansar_sarsim.raw_reconstr,
+                        'sar_focus': oceansar_sarsim.sar_focus})
 
     def test_entrypoints_focus_system_file_and_delete_it_after_success(self):
         calls = []
@@ -136,6 +136,38 @@ class SARSystemErrorTests(unittest.TestCase):
                 self.assertFalse(self.system.exists())
                 self.assertEqual(self.ideal.read_bytes(), self.original_bytes)
         self.assertEqual(calls, ['focus', 'focus'])
+
+    def test_entrypoints_reconstruct_system_raw_before_focusing(self):
+        text = self.cfg.read_text().replace(
+            '[sim]\n', '[sim]\nreconstruction_run=True\nreconstr_raw_file=reconstructed.nc\n')
+        self.cfg.write_text(text + '\n[reconstruction]\nK=2\nupsample_factor=1\n'
+                            'downsample_factor=2\nchannel_groups=[[0, 1]]\n')
+        reconstructed = self.root/'reconstructed.nc'
+        plot_flags = []
+
+        def reconstruct(cfg, raw_path, output, k, upsample, downsample, groups):
+            self.assertEqual(Path(raw_path), self.system)
+            self.assertEqual(Path(output), reconstructed)
+            self.assertEqual((k, upsample, downsample, groups), (2, 1, 2, [[0, 1]]))
+            with Dataset(raw_path) as f:
+                self.assertEqual(f.raw_data_state, 'system_errors')
+            Path(output).write_text('reconstructed')
+
+        def focus(config, raw_path, output, *, plot_show=False):
+            plot_flags.append(plot_show)
+            self.assertEqual(Path(raw_path), reconstructed)
+            self.assertTrue(self.system.exists())
+            self.assertEqual(reconstructed.read_text(), 'reconstructed')
+
+        for entrypoint in ('simulator', 'notebook'):
+            with self.subTest(entrypoint=entrypoint), contextlib.redirect_stdout(io.StringIO()), \
+                 patch.object(oceansar_sarsim, 'raw_reconstr', side_effect=reconstruct) as reconstructor:
+                self.run_entrypoint(entrypoint, focus)
+                reconstructor.assert_called_once()
+                self.assertFalse(self.system.exists())
+                self.assertEqual(self.ideal.read_bytes(), self.original_bytes)
+                reconstructed.unlink()
+        self.assertEqual(plot_flags, [False, True])
 
     def test_entrypoints_retain_system_file_when_focusing_fails(self):
         def fail(*args, **kwargs):
@@ -166,21 +198,18 @@ class SARSystemErrorTests(unittest.TestCase):
         self.assertFalse(self.system.exists())
         self.assertEqual(self.ideal.read_bytes(), self.original_bytes)
 
-    def test_simulator_rejects_reconstruction_overwriting_raw_input(self):
-        from oceansar.radarsim.oceansar_sarsim import sarsim
-
-        text = self.cfg.read_text().replace('proc_run=False', 'proc_run=True')
-        text = text.replace(
+    def test_entrypoints_reject_reconstruction_overwriting_raw_input(self):
+        text = self.cfg.read_text().replace(
             '[sim]\n',
             '[sim]\nreconstruction_run=True\n'
             'reconstr_raw_file=ideal.nc\n')
         self.cfg.write_text(text)
-        with patch(
-                'oceansar.radarsim.oceansar_sarsim.sar_system_errors'
-        ) as system_errors, contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaisesRegex(ValueError, 'paths must be distinct'):
-                sarsim(str(self.cfg))
-        system_errors.assert_not_called()
+        for entrypoint in ('simulator', 'notebook'):
+            with self.subTest(entrypoint=entrypoint), contextlib.redirect_stdout(io.StringIO()), \
+                 patch.object(oceansar_sarsim, 'sar_system_errors') as system_errors:
+                with self.assertRaisesRegex(ValueError, 'paths must be distinct'):
+                    self.run_entrypoint(entrypoint, None)
+                system_errors.assert_not_called()
         self.assertEqual(self.ideal.read_bytes(), self.original_bytes)
 
 

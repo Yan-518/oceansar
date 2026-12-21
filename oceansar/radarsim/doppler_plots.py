@@ -41,7 +41,8 @@ def plot_dc_scaling(ds, plot_path=None, *, show=False):
         One figure with separate sensitivity/scaling panels, plus a nominal
         CRB standard-deviation panel when annotated. Curves show
         near, middle and far range window centres for both CDE and SDE.
-        Invalid inverse factors remain gaps rather than being clipped.
+        A dotted curve shows the model reciprocal on a signed-log scale.
+        Masked factors remain gaps in the reported correction-factor curves.
     """
     if 'dc_sensitivity' not in ds:
         return
@@ -58,14 +59,27 @@ def plot_dc_scaling(ds, plot_path=None, *, show=False):
     for index, column in enumerate(ranges):
         for method_index, method in enumerate(selected.estimator.values):
             label = f'{str(method).upper()}, range {float(selected.range[column]):.0f} m'
-            for axis, variable in zip(axes[:2], ('dc_sensitivity', 'dc_scale_factor')):
-                axis.plot(selected.azimuth, selected[variable].sel(estimator=method).isel(range=column),
-                          color=colors(index), linestyle='-' if method_index == 0 else '--', label=label)
+            color = colors(index)
+            style = '-' if method_index == 0 else '--'
+            gain = selected.dc_sensitivity.sel(estimator=method).isel(range=column).values
+            scale = selected.dc_scale_factor.sel(estimator=method).isel(range=column).values
+            axes[0].plot(selected.azimuth, gain, color=color, linestyle=style, label=label)
+            reciprocal = np.full(gain.shape, np.nan)
+            np.divide(1., gain, out=reciprocal, where=np.isfinite(gain) & (gain != 0))
+            # Separate the signs so a line never connects across a pole.
+            for sign, branch_label in ((-1, None), (1, label)):
+                branch = sign * gain > 0
+                axes[1].plot(selected.azimuth, np.where(branch, reciprocal, np.nan),
+                             color=color, linestyle=':', alpha=.5)
+                axes[1].plot(selected.azimuth, np.where(branch, scale, np.nan),
+                             color=color, linestyle=style, label=branch_label)
         if has_bound:
             axes[2].plot(selected.azimuth, selected.dc_crlb_std.isel(range=column),
                 color=colors(index), label=f'Range {float(selected.range[column]):.0f} m')
     axes[0].set_ylabel('Sensitivity g = d f̂ / d δ')
     axes[1].set_ylabel('Doppler correction factor 1/g')
+    axes[1].set_yscale('symlog', linthresh=1.)
+    axes[1].set_title('Dotted curves show the model reciprocal through masked regions')
     if has_bound:
         axes[2].set_ylabel('Nominal CRB std (Hz)')
         axes[2].set_title('Unequalized acquisition; approximate optimal unbiased estimator floor')
@@ -291,26 +305,29 @@ def plot_dc_summary(ds, plot_path=None, *, show=False, bounds=None):
 
 
 def plot_lag_summary(ds, plot_path=None, *, show=False, plot_format='png'):
-    """Plot spatial means for every pair and the mean map at each antenna lag."""
+    """Plot each pair's spatial means at its signed physical time separation."""
     import matplotlib.pyplot as plt
     destination = Path(plot_path) if plot_path is not None else None
     if destination is not None:
         destination.mkdir(parents=True, exist_ok=True)
+    lag_ms = ds.time_separation_s.values * 1000
+    phase_mean = ds.get('pair_phase_mean')
+    if phase_mean is None:
+        phase_mean = ds.pair_dc_mean * (2*np.pi*ds.time_separation_s)
     for pol in ds.polarization.values:
         figure, axes = plt.subplots(2, 1, figsize=(8, 7), sharex=True, constrained_layout=True)
-        for axis, (quantity, unit) in zip(axes, [('dc', 'Hz'), ('radial_velocity', 'm/s')]):
-            pair_means = ds[f'pair_{quantity}_mean'].sel(polarization=pol)
-            lag_means = ds[f'lag_{quantity}_mean'].sel(polarization=pol)
-            axis.scatter(ds.antenna_lag, pair_means, color='0.45', label='Individual pair means')
-            axis.plot(ds.lag, lag_means, 'o-', label='Mean of lag-averaged map')
+        for axis, means, label in zip(axes, (phase_mean, ds.pair_radial_velocity_mean),
+                                     ('Mean phase (rad)', 'Mean radial velocity (m/s)')):
+            values = means.sel(polarization=pol).values
+            axis.scatter(lag_ms, values)
+            for pair, lag, value in zip(ds.pair.values, lag_ms, values):
+                if np.isfinite(value):
+                    axis.annotate(str(pair), (lag, value), xytext=(4, 4), textcoords='offset points')
             axis.axhline(0, color='0.7', linewidth=.8)
-            axis.set_ylabel(unit)
+            axis.set_ylabel(label)
             axis.grid(True, alpha=.25)
-            axis.legend()
-        axes[-1].set_xticks(ds.lag.values, [f'{int(lag)}\n({int(count)} pairs)'
-                                            for lag, count in zip(ds.lag, ds.lag_pair_count)])
-        axes[-1].set_xlabel('Antenna lag (channel-index difference)')
-        figure.suptitle(f'ATI {pol}: average Doppler and radial velocity by lag')
+        axes[-1].set_xlabel('Signed ATI time lag (ms)')
+        figure.suptitle(f'ATI {pol.upper()} per-pair spatial means')
         if destination is not None:
             figure.savefig(destination / f'ATI_lag_summary_{pol}.{plot_format}', dpi=150)
         if show:
@@ -319,52 +336,12 @@ def plot_lag_summary(ds, plot_path=None, *, show=False, plot_format='png'):
 
 
 def plot_ati(ds, plot_path=None, *, show=False, plot_format='png', bounds=None):
-    import matplotlib.pyplot as plt
-    destination = Path(plot_path) if plot_path is not None else None
-    if destination is not None:
-        destination.mkdir(parents=True, exist_ok=True)
-    bounds = map_plot_bounds(ds, bounds)
-    preview = map_preview(ds)
-    lags = list(ds.lag.values) if 'lag_dc' in ds else [None]
-    for pol in ds.polarization.values:
-        for quantity, suffix, label, unit in (
-                ('dc', 'doppler', 'ATI Doppler frequency', 'Hz'),
-                ('radial_velocity', 'rvel', 'ATI radial velocity', 'm/s')):
-            variable = f'lag_{quantity}' if lags[0] is not None else quantity
-            limit = symmetric_limit(preview[variable].sel(polarization=pol))
-            for lag in lags:
-                values = preview[variable].sel(polarization=pol)
-                lag_title = ''
-                file_suffix = ''
-                if lag is not None:
-                    values = values.sel(lag=lag)
-                    lag_title = f' lag {int(lag)} ({int(ds.lag_pair_count.sel(lag=lag))} pairs)'
-                    file_suffix = f'_lag{int(lag)}' if len(lags) > 1 else ''
-                mean = ds.get(variable + '_mean')
-                if mean is not None:
-                    mean = mean.sel(polarization=pol)
-                    if lag is not None:
-                        mean = mean.sel(lag=lag)
-                else:
-                    mean = values.mean()
-                figure, axis = plt.subplots(figsize=(8, 5), constrained_layout=True)
-                mesh = axis.pcolormesh(preview.range, preview.azimuth, values,
-                                       shading='auto', cmap='bwr', vmin=-limit, vmax=limit)
-                figure.colorbar(mesh, ax=axis, label=f'{label} ({unit})')
-                axis.set(xlabel='Ground range offset (m)', ylabel='Azimuth (m)',
-                         title=f'{label} {pol}{lag_title} — mean {float(mean):.2f} {unit}')
-                set_map_bounds(axis, bounds)
-                if destination is not None:
-                    figure.savefig(destination / f'ATI_{suffix}_{pol}{pol}{file_suffix}.{plot_format}', dpi=150)
-                if show:
-                    plt.show()
-                plt.close(figure)
-    if 'lag_dc_mean' in ds:
-        plot_lag_summary(ds, destination, show=show, plot_format=plot_format)
+    """Display the ATI per-pair summary."""
+    plot_lag_summary(ds, plot_path, show=show, plot_format=plot_format)
 
 
 def plot_comparison(dc, ati, plot_path=None, *, show=False, channel=None, bounds=None):
-    """Compare a DC channel with every ATI lag average in the ATI reference frame.
+    """Compare a DC channel with the ATI reference pair in the shared frame.
 
     Use ADPM-corrected DC/velocity maps when supplied; otherwise use stored-SLC
     phase frequency. ATI retains its InSAR flattening. No raster or channel
@@ -388,36 +365,29 @@ def plot_comparison(dc, ati, plot_path=None, *, show=False, channel=None, bounds
     pols = [pol for pol in dc.polarization.values if pol in ati.polarization.values]
     if not pols:
         raise ValueError('DC and ATI have no common polarization labels')
-    lags = list(ati.lag.values) if 'lag_dc' in ati else [None]
+    pair = ati.attrs.get('reference_pair', '0-1')
     for pol in pols:
         methods = list(dc.estimator.values)
-        for lag in lags:
-            figure, axes = plt.subplots(2, len(methods)+1, figsize=(5*(len(methods)+1), 8),
-                                        sharex=True, sharey=True, constrained_layout=True,
-                                        squeeze=False)
-            lag_label = f' lag {int(lag)} average' if lag is not None else ''
-            for row, (variable, unit) in enumerate((('dc', 'Hz'), ('radial_velocity', 'm/s'))):
-                fields = [dc[variable].sel(polarization=pol, estimator=method) for method in methods]
-                ati_values = ati[f'lag_{variable}'].sel(lag=lag) if lag is not None else ati[variable]
-                fields.append(ati_values.sel(polarization=pol))
-                # Shared scale across all ATI lags and this DC channel for each unit.
-                all_ati = ati[f'lag_{variable}'].sel(polarization=pol) if lag is not None else fields[-1]
-                limit = symmetric_limit(np.concatenate([field.values.ravel() for field in fields[:-1]]
-                                                        + [all_ati.values.ravel()]))
-                dc_label = 'Corrected DC' if dc.attrs.get('dc_plot_corrected', False) else 'DC'
-                labels = [f'{dc_label}{channel_label} {m.upper()}' for m in methods]+[f'ATI{lag_label}']
-                for column, (field, label) in enumerate(zip(fields, labels)):
-                    axis = axes[row, column]
-                    mesh = axis.pcolormesh(field.range, field.azimuth, field,
-                                           shading='auto', cmap='bwr', vmin=-limit, vmax=limit)
-                    axis.set(title=f'{label} ({unit})', xlabel='Ground range offset (m)',
-                             ylabel='Azimuth (m)')
-                    set_map_bounds(axis, bounds)
-                figure.colorbar(mesh, ax=axes[row].tolist(), label=unit)
-            figure.suptitle(f'{pol}: common window-centre coverage')
-            suffix = f'_lag{int(lag)}' if len(lags) > 1 else ''
-            if destination is not None:
-                figure.savefig(destination / f'dc_ati_{pol}{suffix}.png', dpi=150)
-            if show:
-                plt.show()
-            plt.close(figure)
+        figure, axes = plt.subplots(2, len(methods)+1, figsize=(5*(len(methods)+1), 8),
+                                    sharex=True, sharey=True, constrained_layout=True,
+                                    squeeze=False)
+        for row, (variable, unit) in enumerate((('dc', 'Hz'), ('radial_velocity', 'm/s'))):
+            fields = [dc[variable].sel(polarization=pol, estimator=method) for method in methods]
+            fields.append(ati[variable].sel(polarization=pol))
+            limit = symmetric_limit(np.concatenate([field.values.ravel() for field in fields]))
+            dc_label = 'Corrected DC' if dc.attrs.get('dc_plot_corrected', False) else 'DC'
+            labels = [f'{dc_label}{channel_label} {m.upper()}' for m in methods] + [f'ATI pair {pair}']
+            for column, (field, label) in enumerate(zip(fields, labels)):
+                axis = axes[row, column]
+                mesh = axis.pcolormesh(field.range, field.azimuth, field,
+                                       shading='auto', cmap='bwr', vmin=-limit, vmax=limit)
+                axis.set(title=f'{label} ({unit})', xlabel='Ground range offset (m)',
+                         ylabel='Azimuth (m)')
+                set_map_bounds(axis, bounds)
+            figure.colorbar(mesh, ax=axes[row].tolist(), label=unit)
+        figure.suptitle(f'{pol}: common window-centre coverage')
+        if destination is not None:
+            figure.savefig(destination / f'dc_ati_{pol}.png', dpi=150)
+        if show:
+            plt.show()
+        plt.close(figure)

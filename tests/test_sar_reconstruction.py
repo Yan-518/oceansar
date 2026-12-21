@@ -43,15 +43,23 @@ class SARReconstructionTests(unittest.TestCase):
             sar_reconstruction._validate_group_ambiguities(
                 [[0], [1, 2]], [2, 2])
 
-    def test_five_channel_group_keeps_zero_phase_reference(self):
-        self.assertEqual(
-            sar_reconstruction._group_reference_baseline(
-                np.array([0., 2.2, 4.4, 6.6, 8.8])),
-            0.)
-        self.assertEqual(
-            sar_reconstruction._group_reference_baseline(
-                np.array([0., 2.2])),
-            1.1)
+    def test_mixed_groups_recover_the_same_phase_reference(self):
+        baselines = np.array([1., 3.2, 5.4, 7.6, 9.8])
+        wavelength, sr0, v_orbit = .24, 700e3, 7500.
+        prf, frequency, count = 1000., 250., 128
+        phase = np.exp(-1j*np.pi*(baselines**2/(2*wavelength*sr0)
+                                  + baselines*frequency/v_orbit))
+        raw = (phase[:, None] * np.exp(2j*np.pi*frequency*np.arange(count)/prf))[..., None]
+        output_tone = np.exp(2j*np.pi*frequency*np.arange(2*count)/(2*prf))
+
+        for group, k, up, down in (([0, 1], 2, 1, 1), ([2, 3, 4], 3, 2, 3),
+                                    ([0, 1, 2, 3, 4], 4, 1, 2), ([4], 1, 2, 1)):
+            with self.subTest(group=group):
+                result = sar_reconstruction._reconstruct_group(
+                    raw[group], baselines[group], baselines[0], k, prf,
+                    wavelength, sr0, v_orbit, up, down)
+                phasor = np.mean(result[32:-32, 0]/output_tone[32:-32])
+                np.testing.assert_allclose(phasor/abs(phasor), phase[0], atol=1e-10)
 
     def test_transfer_matrix_subtracts_reference_baseline(self):
         baselines = np.array([0., 2.2])
@@ -96,7 +104,7 @@ class SARReconstructionTests(unittest.TestCase):
                 'num_ch': 5,
             }.items():
                 raw_file.set(name, value)
-            raw_file.set('b_ati', [0., 2.2, 4.4, 6.6, 8.8])
+            raw_file.set('b_ati', [1., 3.2, 5.4, 7.6, 9.8])
             raw_file.set('b_xti', np.zeros(5))
             raw_file.set('sr_pt', np.arange(shape[2], dtype=float))
             raw_file.set('NRCS_avg', np.ones((1, shape[2])))
@@ -117,41 +125,42 @@ class SARReconstructionTests(unittest.TestCase):
                     side_effect=lambda values, coordinates, axis, extrapolate:
                     np.asarray(values)[:, :len(coordinates)]):
                 sar_reconstruction.raw_reconstr(
-                    object(), str(raw_path), str(output_path), K=[2, 3],
-                    upsample_factor=[2, 1], downsample_factor=[4, 3],
-                    channel_groups=[[0, 1], [2, 3, 4]])
+                    object(), str(raw_path), str(output_path), K=[2, 3, 4],
+                    upsample_factor=[2, 1, 1], downsample_factor=[4, 3, 4],
+                    channel_groups=[[0, 1], [2, 3, 4], [0, 1, 2, 3, 4]])
 
             with Dataset(output_path) as product:
-                self.assertEqual(len(product.dimensions['ch_dim']), 2)
+                self.assertEqual(len(product.dimensions['ch_dim']), 3)
                 np.testing.assert_allclose(
-                    product.variables['b_ati'][:], [1.1, 6.6])
+                    product.variables['b_ati'][:], [2.1, 7.6, 5.4])
                 self.assertIn(
-                    'zero-baseline phase reference',
+                    'first input antenna',
                     product.reconstruction_reference)
                 self.assertIn('physical baseline',
                               product.reconstruction_reference)
+                self.assertEqual(product.azimuth_coregistered, 1)
                 np.testing.assert_allclose(
                     json.loads(
                         product.reconstruction_phase_reference_baselines),
-                    [1.1, 6.6])
+                    [1., 1., 1.])
                 np.testing.assert_array_equal(
-                    product.variables['ids_ch'][:], [0, 1, 2, 3, 4])
+                    product.variables['ids_ch'][:], [0, 1, 2, 3, 4, 0, 1, 2, 3, 4])
                 self.assertEqual(
                     json.loads(product.reconstruction_channel_groups),
-                    [[0, 1], [2, 3, 4]])
+                    [[0, 1], [2, 3, 4], [0, 1, 2, 3, 4]])
                 self.assertEqual(
                     json.loads(product.reconstruction_ambiguity_counts),
-                    [2, 3])
+                    [2, 3, 4])
                 self.assertEqual(
                     json.loads(product.reconstruction_upsample_factors),
-                    [2, 1])
+                    [2, 1, 1])
                 self.assertEqual(
                     json.loads(product.reconstruction_downsample_factors),
-                    [4, 3])
+                    [4, 3, 4])
                 output = (
                     product.variables['raw_data_r'][:]
                     + 1j * product.variables['raw_data_i'][:])
-                self.assertEqual(output.shape, (1, 2, 8, 2))
+                self.assertEqual(output.shape, (1, 3, 8, 2))
                 self.assertTrue(np.isfinite(output).all())
 
     def test_single_channel_group_passes_through_and_resamples(self):
@@ -187,10 +196,10 @@ class SARReconstructionTests(unittest.TestCase):
             def reconstruct_group(group_data, baselines, reference_baseline,
                                   count, prf, wavelength, sr0, v_orbit,
                                   upsample, downsample):
-                self.assertEqual(group_data.shape[0], 2)
-                np.testing.assert_allclose(group_data, raw[0, [1, 2]], atol=2e-6)
-                self.assertEqual(count, 2)
-                return np.full((16, shape[3]), 9. + 0j)
+                self.assertEqual(reference_baseline, 0.)
+                indices = [2] if count == 1 else [1, 2]
+                np.testing.assert_allclose(group_data, raw[0, indices], atol=2e-6)
+                return np.full((16, shape[3]), 9. + count*1j)
 
             with patch.object(
                     sar_reconstruction, 'make_geohistory',
@@ -211,11 +220,11 @@ class SARReconstructionTests(unittest.TestCase):
                         for row in values
                     ], axis=0)):
                 sar_reconstruction.raw_reconstr(
-                    object(), str(raw_path), str(output_path), K=[2, 2],
-                    upsample_factor=[2, 1], downsample_factor=[1, 1],
-                    channel_groups=[[0], [1, 2]])
+                    object(), str(raw_path), str(output_path), K=[2, 2, 2],
+                    upsample_factor=[2, 1, 2], downsample_factor=[1, 1, 1],
+                    channel_groups=[[0], [1, 2], [2]])
 
-            reconstruct.assert_called_once()
+            self.assertEqual(reconstruct.call_count, 2)
             with Dataset(output_path) as product:
                 output = (
                     product.variables['raw_data_r'][:]
@@ -224,16 +233,17 @@ class SARReconstructionTests(unittest.TestCase):
                     raw[0, 0], up=2, down=1, axis=0)
                 np.testing.assert_allclose(
                     output[0, 0], expected_passthrough, atol=2e-6)
-                np.testing.assert_allclose(output[0, 1], 9. + 0j)
+                np.testing.assert_allclose(output[0, 1], 9. + 2j)
+                np.testing.assert_allclose(output[0, 2], 9. + 1j)
                 np.testing.assert_allclose(
-                    product.variables['b_ati'][:], [0., 3.3])
+                    product.variables['b_ati'][:], [0., 3.3, 4.4])
                 self.assertEqual(
                     json.loads(product.reconstruction_ambiguity_counts),
-                    [1, 2])
+                    [1, 2, 1])
                 phase_references = json.loads(
                     product.reconstruction_phase_reference_baselines)
-                self.assertIsNone(phase_references[0])
-                self.assertAlmostEqual(phase_references[1], 3.3)
+                self.assertEqual(phase_references, [0., 0., 0.])
+                self.assertEqual(product.azimuth_coregistered, 1)
 
 
 if __name__ == '__main__':

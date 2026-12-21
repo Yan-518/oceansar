@@ -125,10 +125,15 @@ def _write_statistics(path, ati, statistics):
     maps = {
         'doppler_hz': 'dc', 'radial_velocity': 'radial_velocity',
         'pair_doppler_hz': 'pair_dc', 'pair_radial_velocity': 'pair_radial_velocity',
-        'lag_doppler_hz': 'lag_dc', 'lag_radial_velocity': 'lag_radial_velocity',
     }
+    prefixes = ('pair',)
+    if 'lag' in ati.dims:
+        maps.update(lag_doppler_hz='lag_dc', lag_radial_velocity='lag_radial_velocity')
+        prefixes = ('pair', 'lag')
     statistics['doppler_mean_hz'] = ati.dc_mean.values
-    for prefix in ('pair', 'lag'):
+    statistics['pair_phase_mean_rad'] = ati.pair_phase_mean.values
+    statistics['pair_phase_std_rad'] = ati.pair_phase_std.values
+    for prefix in prefixes:
         for stat in ('mean', 'std'):
             for quantity, suffix in (('dc', 'doppler_' + stat + '_hz'),
                                      ('radial_velocity', 'radial_velocity_' + stat)):
@@ -137,7 +142,8 @@ def _write_statistics(path, ati, statistics):
                       ('pair_time_separation_s', 'time_separation_s'),
                       ('lag_pair_count', 'lag_pair_count'), ('azimuth_m', 'azimuth'),
                       ('ground_range_m', 'range')):
-        statistics[key] = ati[name].values
+        if name in ati:
+            statistics[key] = ati[name].values
     write_ati_archive(path, statistics, ati.encoding['source'], maps)
 
 
@@ -180,7 +186,7 @@ def _plot_velocity_diagnostics(finish, diagnostics, edges, pols):
 @memory_limited
 def ati_process(cfg_file, insar_output_file, ocean_file, output_file, *,
                 result_file=None, plot_show=False, plot_bounds=None):
-    """Write all-pair and lag-averaged ATI maps, reports and configured diagnostics.
+    """Write all-pair ATI maps, spatial statistics and configured diagnostics.
 
     The output grid retains the full-window region of the InSAR input. Pair
     phase is unwrapped about its mode and converted using the signed time
@@ -263,11 +269,11 @@ def ati_process(cfg_file, insar_output_file, ocean_file, output_file, *,
                         azimuth[0] - spacing[0]/2, azimuth[-1] + spacing[0]/2]
         lut = source['coh_lut'][...]
         if num_ch > 1:
-            print('Writing ATI pair and lag maps...')
             layout, indices = ati_pair_coordinates(
                 lut, source['b_ati'][...], v_orbit, float(source['f0'][...]),
                 pols, azimuth, ground_range, source['ml_coherence'].shape[0])
-            layout = layout.assign_coords(channel=np.arange(channels), lag=np.arange(1, num_ch))
+            layout = layout.assign_coords(channel=np.arange(channels))
+            print('Writing ATI pair and lag maps...' if 'lag' in layout.coords else 'Writing ATI pair maps...')
             layout.attrs.update(
                 source_insar=os.path.abspath(insar_output_file),
                 acquisition_mode=metadata.acquisition_mode(source, cfg),
@@ -316,14 +322,12 @@ def ati_process(cfg_file, insar_output_file, ocean_file, output_file, *,
     with xr.open_dataset(result_file, engine='h5netcdf', cache=False) as ati:
         with output_file.open('w') as output:
             output.write(report + f'\nValid window-centre extent (m): {image_extent}\n')
-            for prefix, title in (('pair', 'PER-PAIR'), ('lag', 'LAG-AVERAGED')):
-                columns = [f'{prefix}_{q}_{s}' for q in ('dc', 'radial_velocity') for s in ('mean', 'std')]
-                if prefix == 'lag':
-                    columns.append('lag_pair_count')
-                summary = ati[columns].to_dataframe().to_string()
-                output.write(f'ATI {title} SPATIAL MEAN AND STD (Hz, m/s)\n{summary}\n\n')
-                if prefix == 'lag':
-                    print('ATI lag averages:\n' + summary)
+            columns = [f'pair_{quantity}_{stat}' for quantity in ('phase', 'dc', 'radial_velocity')
+                       for stat in ('mean', 'std')]
+            summary = ati[columns].to_dataframe().sort_values('time_separation_s').to_string()
+            heading = 'ATI per-pair spatial means and standard deviations (rad, Hz, m/s)'
+            output.write(f'{heading}\n{summary}\n\n')
+            print(f'{heading}\n{summary}')
             for title, (mean, std) in (
                     ('RADIAL VELOCITY - NO SMOOTHING', (radial_mean, radial_std)),
                     ('RADIAL VELOCITY - SMOOTHING (OCEAN GRID WIN. SIZE=%dx%d)' % tuple(surface_counts),

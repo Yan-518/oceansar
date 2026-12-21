@@ -15,7 +15,7 @@ import numpy as np
 from drama.performance.sar.antenna_patterns import pattern
 
 
-from oceansar.ocs_io.sar_config import resolve_acquisition, selected as _selected
+from oceansar.ocs_io.sar_config import resolve_acquisition, selected as _selected, subswath_index
 
 
 def channel_positions(cfg):
@@ -76,7 +76,7 @@ class SarAntenna:
         definitions = {}
         selected_mode = getattr(cfg.mode, 'definition', None)
         mcnf = getattr(cfg, selected_mode) if selected_mode not in (None, 'None') else None
-        swath = int(getattr(cfg.mode, 'subswath', 0))
+        index = subswath_index(cfg.mode) if mcnf is not None else 0
         names = {role: getattr(cfg.sar, f'{role}_antenna', f'{role}_ant') for role in ('tx', 'rx')}
 
         def build(name, role, chain=()):
@@ -112,8 +112,8 @@ class SarAntenna:
             for axis, count in (('a', int(section.Na)), ('e', int(section.Ne))):
                 weight = np.asarray(getattr(section, f'w{axis}_{role}', 1))
                 if not chain and role == 'rx' and axis == 'e' and mcnf is not None and hasattr(mcnf, 'we_rx'):
-                    weight = np.asarray(_selected(mcnf.we_rx, swath, 'mode.we_rx'))
-                phase_key = f'w{axis}_{role}_phase_{swath+1}'
+                    weight = np.asarray(_selected(mcnf.we_rx, index, 'mode.we_rx'))
+                phase_key = f'w{axis}_{role}_phase_{index + 1}'
                 if not chain and mcnf is not None and hasattr(mcnf, phase_key):
                     phases = np.asarray(getattr(mcnf, phase_key), dtype=float)
                     if phases.shape != (count,) or not np.isfinite(phases).all():
@@ -131,7 +131,7 @@ class SarAntenna:
                 'el0', 'G0', 'xpol2cpol') if hasattr(section, key)}
             squint = getattr(section, 'squint', getattr(cfg.sar, 'squint', 0))
             if mcnf is not None and hasattr(mcnf, 'squint'):
-                squint = _selected(mcnf.squint, swath, 'mode.squint')
+                squint = _selected(mcnf.squint, index, 'mode.squint')
             return pattern(float(cfg.sar.f0), type_a=section.type_a, type_e=section.type_e,
                            La=section.La, Le=section.Le, Nel_a=int(section.Na), Nel_e=int(section.Ne),
                            spacing_a=getattr(section, 'azimuth_spacing', 1),
@@ -140,10 +140,14 @@ class SarAntenna:
                            **weights, **optional)
 
         tx, rx = build(names['tx'], 'tx'), build(names['rx'], 'rx')
+        if mcnf is None:
+            mode = {key: _plain(value) for key, value in vars(cfg.mode).items() if key != 'elements'}
+        else:
+            # The v1 product snapshot stores the zero-based array index.
+            mode = dict(definition=selected_mode, subswath=index)
         return cls(tx, rx, dict(schema='drama-azimuth-v1', f0=float(cfg.sar.f0),
             squint=float(getattr(cfg.sar, 'squint', 0)), antennas=names, sections=definitions,
-            mode=({key: _plain(getattr(cfg.mode, key)) for key in ('definition', 'subswath') if hasattr(cfg.mode, key)}
-                  if mcnf is not None else {key: _plain(value) for key, value in vars(cfg.mode).items() if key != 'elements'}),
+            mode=mode,
             mode_definition=None if mcnf is None else {key: _plain(value) for key, value in vars(mcnf).items() if key != 'elements'}))
 
     @classmethod
@@ -167,6 +171,7 @@ class SarAntenna:
             setattr(config, name, SimpleNamespace(**values))
         definition = data['mode_definition']
         if definition is not None:
+            config.mode.subswath = getattr(config.mode, 'subswath', 0) + 1
             setattr(config, config.mode.definition, SimpleNamespace(**definition))
         return cls.from_config(config)
 

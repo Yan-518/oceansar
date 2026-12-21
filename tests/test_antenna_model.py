@@ -52,19 +52,25 @@ class AntennaModelTests(unittest.TestCase):
         cfg.rx_ant.Na = 5
         cfg.rx_ant.wa_rx = .7
         cfg.mode.definition = 'SM'
-        cfg.mode.subswath = 1
-        cfg.SM = definition(cfg, inc_near=[20., 29.], inc_far=[25., 35.], steering_rate=0.,
+        cfg.SM = definition(cfg, inc_angle=[22., 30.], inc_near=[20., 29.], inc_far=[25., 35.],
+                    steering_rate=0., wa_tx_phase_1=np.arange(10)*3.,
                     wa_tx_phase_2=np.linspace(-30., 40., 10))
-        model = SarAntenna.from_config(cfg)
-        tx = pattern(cfg.sar.f0, La=11., Le=1., Nel_a=10, Nel_e=1,
-                     type_a='phased_array', type_e='phased_array', verbosity=0,
-                     wa=np.exp(1j*np.deg2rad(cfg.SM.wa_tx_phase_2)))
         rx = pattern(cfg.sar.f0, La=2.2, Le=1., Nel_a=5, Nel_e=1,
                      type_a='phased_array', type_e='phased_array', verbosity=0, wa=.7)
         u = np.linspace(-.04, .04, 101)
-        np.testing.assert_allclose(model.field(u), tx.azimuth(u)[0]*rx.azimuth(u)[0])
-        self.assertGreater(np.max(abs(model.field(u).imag)), .01)
-        self.assertFalse(np.allclose(model.field(u), SarAntenna.from_config(configuration()).field(u)))
+        for number, phases in enumerate((cfg.SM.wa_tx_phase_1, cfg.SM.wa_tx_phase_2), start=1):
+            with self.subTest(subswath=number):
+                cfg.mode.subswath = number
+                model = SarAntenna.from_config(cfg)
+                tx = pattern(cfg.sar.f0, La=11., Le=1., Nel_a=10, Nel_e=1,
+                             type_a='phased_array', type_e='phased_array', verbosity=0,
+                             wa=np.exp(1j*np.deg2rad(phases)))
+                np.testing.assert_allclose(model.field(u), tx.azimuth(u)[0]*rx.azimuth(u)[0])
+                self.assertGreater(np.max(abs(model.field(u).imag)), .01)
+                self.assertEqual(model.configuration['mode']['subswath'], number - 1)
+                product = NS(antenna_configuration=json.dumps(model.configuration))
+                restored = SarAntenna.from_product(cfg, product)
+                np.testing.assert_array_equal(restored.field(u), model.field(u))
 
     def test_compound_rx_is_one_channel_and_replication_does_not_change_pattern(self):
         cfg = configuration()
@@ -93,7 +99,7 @@ class AntennaModelTests(unittest.TestCase):
         cfg = configuration()
         before = vars(cfg.ocean).copy()
         cfg.mode.definition = 'SM'
-        cfg.mode.subswath = 1
+        cfg.mode.subswath = 2
         cfg.SM = definition(cfg, inc_near=[20., 29.], inc_far=[25., 35.], PRF=[1000., 1500.],
                     pulse_bw=[10e6, 20e6], proc_bw=[300., 600.], steering_rate=[0., 0.])
         resolve_acquisition(cfg)
@@ -104,7 +110,7 @@ class AntennaModelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'steering'):
             resolve_acquisition(cfg)
         cfg.SM.steering_rate = 0
-        cfg.mode.subswath = 0
+        cfg.mode.subswath = 1
         with self.assertRaisesRegex(ValueError, 'incidence'):
             resolve_acquisition(cfg)
 
@@ -155,7 +161,7 @@ class AntennaModelTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder)/'source.cfg'
             target = Path(folder)/'saved.cfg'
-            source.write_text('[mode]\ndefinition=SM\nsubswath=0\n'
+            source.write_text('[mode]\ndefinition=SM\nsubswath=1\n'
                               '[processing]\n[SM]\nmode=scansar\ninc_angle=[30]\npol=vv\nover_fs=1.08\nburst_length=[1.2]\nproc_tapering=1\ninc_near=[29]\ninc_far=[31]\n'
                               'PRF=[1378]\npulse_bw=[6.47856e+7]\nproc_bw=[643]\n'
                               'pulse_length=[0.00004]\n[rx_ant]\nwa_rx=[0.1234567890123, 1]\n')
@@ -163,10 +169,14 @@ class AntennaModelTests(unittest.TestCase):
             cfg.save(str(target))
             restored = ocs_io.ConfigFile(str(target))
             resolve_acquisition(restored)
+            self.assertEqual(restored.mode.subswath, 1)
             self.assertEqual(restored.mode.prf, 1378.)
             self.assertEqual(restored.mode.rg_bw, 6.47856e7)
             np.testing.assert_array_equal(restored.rx_ant.wa_rx, cfg.rx_ant.wa_rx)
             np.testing.assert_array_equal(restored.SM.pulse_length, [4e-5])
+            source.write_text(source.read_text().replace('subswath=1', 'subswath=0'))
+            with self.assertRaisesRegex(ValueError, 'use 1 for the first subswath'):
+                ocs_io.ConfigFile(str(source))
 
     def test_invalid_geometry_and_recursive_models_fail_before_simulation(self):
         cfg = configuration()

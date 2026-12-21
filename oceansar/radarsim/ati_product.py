@@ -73,14 +73,19 @@ def _define_maps(output, layout):
         create('pair_' + name, ('pair',) + grid)
         if name != 'coherence':
             create(name, grid)
-    for name in ESTIMATES:
-        create('lag_' + name, ('lag',) + grid)
+    for name in ('phase', *ESTIMATES):
         for stat in ('mean', 'std'):
-            for prefix in ('pair', 'lag'):
-                create(f'{prefix}_{name}_{stat}', (prefix, 'polarization'))
+            create(f'pair_{name}_{stat}', ('pair', 'polarization'))
+    for name in ESTIMATES:
+        for stat in ('mean', 'std'):
             create(f'{name}_{stat}', ('polarization',))
-    create('lag_valid_pair_count', ('lag',) + grid, 'i8')
-    create('lag_pair_count', ('lag',), 'i8')
+    if 'lag' in layout.coords:
+        for name in ESTIMATES:
+            create('lag_' + name, ('lag',) + grid)
+            for stat in ('mean', 'std'):
+                create(f'lag_{name}_{stat}', ('lag', 'polarization'))
+        create('lag_valid_pair_count', ('lag',) + grid, 'i8')
+        create('lag_pair_count', ('lag',), 'i8')
     create('intensity', ('channel',) + grid).setncatts(
         {'units': 'm2/m2', 'long_name': 'Multilooked channel intensity'})
 
@@ -128,15 +133,16 @@ def write_ati_product(path, layout, indices, source, interior):
                         output['pair_' + name][pair, pol] = plane
                         if pair == 0 and name != 'coherence':
                             output[name][pol] = plane
-                        if name in ESTIMATES:
+                        if name != 'coherence':
                             for stat, value in (('mean', np.nanmean(plane)),
                                                 ('std', np.nanstd(plane))):
                                 output[f'pair_{name}_{stat}'][pair, pol] = value
-                                if pair == 0:
+                                if pair == 0 and name in ESTIMATES:
                                     output[f'{name}_{stat}'][pol] = value
                     del coherence, maps, plane
 
-            _write_lags(output, layout)
+            if 'lag' in layout.coords:
+                _write_lags(output, layout)
             for channel in range(layout.sizes['channel']):
                 for pol in range(layout.sizes['polarization']):
                     for rows in map_rows(layout.sizes['azimuth']):

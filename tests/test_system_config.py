@@ -13,17 +13,18 @@ class SystemConfigTests(unittest.TestCase):
     def test_split_example_and_runtime_aliases_have_no_duplicate_entries(self):
         cfg=ocs_io.ConfigFile(str(ROOT/'par/sim_example_rosel.cfg'))
         self.assertEqual(cfg.mode.elements,['definition','subswath'])
-        self.assertEqual(cfg.mode.definition,'RWV')
+        self.assertEqual(cfg.mode.definition,'RIW')
+        self.assertEqual(cfg.mode.subswath,1)
         self.assertEqual((cfg.mode.prf,cfg.mode.rg_bw,cfg.mode.t_burst),(1378.,64785600.,1.2))
-        self.assertEqual((cfg.mode.inc_angle,cfg.mode.pol,cfg.mode.over_fs),(30.,'vv',1.08))
+        self.assertEqual((cfg.mode.inc_angle,cfg.mode.pol,cfg.mode.over_fs),(31.,'vv',1.08))
         self.assertNotIn('doppler_bw',cfg.processing.elements)
         self.assertNotIn('az_weighting',cfg.processing.elements)
-        self.assertTrue(cfg.RWV.scansar)
-        self.assertEqual(cfg.mode.image_length,20000.)
+        self.assertTrue(cfg.RIW.scansar)
+        self.assertEqual(cfg.mode.image_length,25000.)
         before=(cfg.ocean.Lx,cfg.ocean.Ly,cfg.ocean.dx,cfg.ocean.dy)
-        cfg.RWV.PRF[0]=1400.
-        cfg.RWV.proc_bw[0]=600.
-        cfg.RWV.burst_length[0]=1.1
+        cfg.RIW.PRF[0]=1400.
+        cfg.RIW.proc_bw[0]=600.
+        cfg.RIW.burst_length[0]=1.1
         resolve_acquisition(cfg)
         self.assertEqual((cfg.mode.prf,cfg.processing.doppler_bw,cfg.mode.t_burst),(1400.,600.,1.1))
         self.assertEqual(before,(cfg.ocean.Lx,cfg.ocean.Ly,cfg.ocean.dx,cfg.ocean.dy))
@@ -31,13 +32,13 @@ class SystemConfigTests(unittest.TestCase):
     def test_exported_bundle_is_portable_and_preserves_selected_system_edits(self):
         cfg=ocs_io.ConfigFile(str(ROOT/'par/sim_example_rosel.cfg'))
         original=(ROOT/'par/systems/rosel.cfg').read_bytes()
-        cfg.RWV.PRF[0]=1400.
+        cfg.RIW.PRF[0]=1400.
         cfg.sar.num_ch=3
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder)
             target=cfg.copy_to(root)
             text=target.read_text()
-            self.assertNotIn('[RWV]',text)
+            self.assertNotIn('[RIW]',text)
             self.assertNotIn('prf=',text.lower())
             self.assertNotIn('doppler_bw=',text)
             self.assertTrue((root/'sim_example_rosel_system.cfg').exists())
@@ -75,29 +76,29 @@ class SystemConfigTests(unittest.TestCase):
     def test_subswath_edit_preserves_other_entries(self):
         import numpy as np
         cfg=ocs_io.ConfigFile(str(ROOT/'par/sim_example_rosel.cfg'))
-        cfg.RWV.PRF=np.array([1300.,1400.])
-        cfg.RWV.inc_angle=np.array([30.,31.])
-        cfg.RWV.pulse_bw=np.array([60e6,64e6])
-        cfg.RWV.burst_length=np.array([1.,1.2])
-        cfg.RWV.proc_bw=np.array([600.,643.])
-        cfg.RWV.inc_near=np.array([29.,30.])
-        cfg.RWV.inc_far=np.array([31.,32.])
-        cfg.mode.subswath=1
+        cfg.RIW.PRF=np.array([1300.,1400.])
+        cfg.RIW.inc_angle=np.array([30.,31.])
+        cfg.RIW.pulse_bw=np.array([60e6,64e6])
+        cfg.RIW.burst_length=np.array([1.,1.2])
+        cfg.RIW.proc_bw=np.array([600.,643.])
+        cfg.RIW.inc_near=np.array([29.,30.])
+        cfg.RIW.inc_far=np.array([31.,32.])
+        cfg.mode.subswath=2
         resolve_acquisition(cfg)
         set_mode_parameter(cfg, 'prf', 1450.)
         set_mode_parameter(cfg, 'az_weighting', .8)
-        np.testing.assert_array_equal(cfg.RWV.PRF,[1300.,1450.])
-        np.testing.assert_array_equal(cfg.RWV.proc_tapering,[1.,.8])
+        np.testing.assert_array_equal(cfg.RIW.PRF,[1300.,1450.])
+        np.testing.assert_array_equal(cfg.RIW.proc_tapering,[1.,.8])
         self.assertEqual(cfg.mode.prf,1450.)
         self.assertEqual(cfg.processing.az_weighting,.8)
 
     def test_unimplemented_mode_and_steering_are_explicit_errors(self):
         cfg=ocs_io.ConfigFile(str(ROOT/'par/sim_example_rosel.cfg'))
-        cfg.RWV.mode='TOPS'
+        cfg.RIW.mode='TOPS'
         with self.assertRaisesRegex(ValueError,'not implemented'):
             resolve_acquisition(cfg)
-        cfg.RWV.mode='scansar'
-        cfg.RWV.steering_rate=1.
+        cfg.RIW.mode='scansar'
+        cfg.RIW.steering_rate=1.
         with self.assertRaisesRegex(ValueError,'steering'):
             resolve_acquisition(cfg)
 

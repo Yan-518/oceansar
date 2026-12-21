@@ -333,6 +333,9 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
     cfg_file : str or path-like
         Configuration supplying L2_wavespectrum sublook,
         multilook, Welch averaging, outlier-removal and plotting controls.
+        n_sublook sets the number of equal Doppler sublooks. The optional
+        sublook_guard_band_hz sets the gap between adjacent sublooks in Hz.
+        It defaults to zero.
         L2_wavespectrum.window_size specifies the Welch tile support in metres
         (azimuth, ground range), or a scalar for both axes. Defaults to
         (2000, 2000) when absent. The shared estimator rounds pixel counts to
@@ -400,6 +403,14 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
     plot_proc_ampl = cfg.L2_wavespectrum.plot_proc_ampl
     plot_spectrum = cfg.L2_wavespectrum.plot_spectrum
     n_sublook = cfg.L2_wavespectrum.n_sublook
+    if (isinstance(n_sublook, (bool, np.bool_))
+            or not isinstance(n_sublook, (int, np.integer)) or n_sublook < 2):
+        raise ValueError('L2_wavespectrum.n_sublook must be an integer of at least 2')
+    guard_band = getattr(cfg.L2_wavespectrum, 'sublook_guard_band_hz', 0.)
+    if (isinstance(guard_band, (bool, np.bool_))
+            or not isinstance(guard_band, (int, float, np.integer, np.floating))
+            or not np.isfinite(guard_band) or guard_band < 0):
+        raise ValueError('L2_wavespectrum.sublook_guard_band_hz must be finite and nonnegative')
     sublook_weighting = cfg.L2_wavespectrum.sublook_az_weighting
     try:
         window_size = np.broadcast_to(np.asarray(
@@ -434,6 +445,9 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
     inc_angle = proc_content.get('inc_angle')
     b_ati = proc_content.get('b_ati')
     b_xti = proc_content.get('b_xti')
+    reconstruction_metadata = {name: proc_content.__file__.getncattr(name) for name in (
+        'reconstruction_channel_groups', 'reconstruction_phase_reference_baselines')
+        if name in proc_content.__file__.ncattrs()}
     f0 = proc_content.get('f0')
     prf = metadata.azimuth_sampling(proc_content.__file__)
     num_ch = proc_data.shape[0]
@@ -446,6 +460,24 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
     inc_angle = np.deg2rad(proc_content.get('inc_angle'))
     # print(f"Read inc_angle from proc file: {np.rad2deg(inc_angle)}")
     proc_content.close()
+
+    sublook_bw = (proc_bw - (n_sublook - 1) * guard_band) / n_sublook
+    if sublook_bw <= 0:
+        raise ValueError('L2_wavespectrum.sublook_guard_band_hz leaves no bandwidth for the sublooks')
+    sublook_lower = -proc_bw / 2 + np.arange(n_sublook) * (sublook_bw + guard_band)
+    sublook_upper = sublook_lower + sublook_bw
+    fa = sp.fft.fftfreq(proc_data.shape[-2], d=1/prf)
+    sublook_filt = []
+    for lower, upper in zip(sublook_lower, sublook_upper):
+        support = (fa > lower) & (fa < upper)
+        if not np.any(support):
+            raise ValueError('A Doppler sublook contains no FFT bins. Reduce the guard band or number of sublooks.')
+        win = np.zeros_like(fa)
+        win[support] = sublook_weighting - (1 - sublook_weighting) * np.cos(
+            2 * np.pi * (fa[support] - lower) / sublook_bw)
+        sublook_filt.append(win)
+    print(f'{n_sublook} Doppler sublooks at {sublook_bw:g} Hz each with {guard_band:g} Hz gaps')
+
     # OCEAN SURFACE
     surface = OceanSurface()
     surface.load(ocean_file, compute=['V'])
@@ -543,21 +575,6 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
         i_all.append(this_i[az_min:az_max, rg_min:rg_max])
     i_all = np.array(i_all)
 
-    ## Wave spectra computation
-    ## Processed Doppler bandwidth
-    fa = sp.fft.fftfreq(proc_data_rshp[1], 1/prf)
-    # Filters
-    sublook_filt = []
-    sublook_bw = proc_bw / n_sublook
-    for i_sbl in range(n_sublook):
-        fa_min = -1 * proc_bw / 2 + i_sbl * sublook_bw
-        fa_max = fa_min + sublook_bw
-        fa_c = (fa_max + fa_min)/2
-        win = np.where(np.logical_and(fa > fa_min, fa < fa_max),
-                       (sublook_weighting - (1 - sublook_weighting) * np.cos(2 * np.pi * (fa - fa_min) / sublook_bw)),
-                       0)
-        sublook_filt.append(win)
-
     # Apply sublooks
     az_downsmp = max(1, int(np.floor(az_ml / 2)))
     rg_downsmp = max(1, int(np.floor(rg_ml / 2)))
@@ -580,8 +597,6 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
         'grg_spacing': delta_rg,
     }
     xspecs = []
-    tind = 0
-    xspec_lut = np.zeros((len(sublooks), len(sublooks)), dtype=int)
     sublook_pair_1 = []
     sublook_pair_2 = []
     kgrg = None
@@ -589,10 +604,8 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
 
     for ind1 in range(len(sublooks)):
         for ind2 in range(ind1 + 1, len(sublooks)):
-            xspec_lut[ind1, ind2] = tind
             sublook_pair_1.append(ind1)
             sublook_pair_2.append(ind2)
-            tind = tind + 1
             pair_xspecs = []
             for chind in range(sublooks[ind1].shape[0]):
                 kgrg_, kaz_, xspec, tiles = welch_xspec(
@@ -627,6 +640,9 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
             'sublook_1': ('sublook_pair', sublook_pair_1),
             'sublook_2': ('sublook_pair', sublook_pair_2),
             'sublook': np.arange(len(sublooks)),
+            'sublook_doppler_lower_hz': ('sublook', sublook_lower, {'units': 'Hz'}),
+            'sublook_doppler_upper_hz': ('sublook', sublook_upper, {'units': 'Hz'}),
+            'sublook_doppler_center_hz': ('sublook', (sublook_lower + sublook_upper)/2, {'units': 'Hz'}),
             'channel': np.arange(int(ch_dim[0])),
             'polarization': np.asarray(polt),
             'kx': kgrg,
@@ -645,6 +661,8 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
             'range_pixel_spacing': float(delta_rg),
             'azimuth_pixel_spacing': float(delta_az),
             'sublook_count': int(n_sublook),
+            'sublook_guard_band_hz': float(guard_band),
+            'sublook_bandwidth_hz': float(sublook_bw),
             'slc_roi_samples': [az_min, az_max, rg_min, rg_max],
             # The core returns one spectral bin per actual tile pixel.
             # Record both requested metres and the rounded/clipped support.
@@ -653,6 +671,7 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
             'welch_tile_extent_m': [float(kaz.size*delta_az),
                                     float(kgrg.size*delta_rg)],
         })
+    xspec_dataset.attrs.update(reconstruction_metadata)
     xspec_dataset['wxspec'].attrs['long_name'] = (
         'Welch cross-spectrum of sublook intensities')
     xspec_dataset['kx'].attrs.update({
@@ -709,21 +728,22 @@ def l2_wavespectrum(cfg_file, proc_output_file, ocean_file, output_file, xvmax=1
             plt.colorbar()
             finish_figure(plt.gcf(), save_path, save=plot_save, show=plot_show)
 
-    # Plot the first channel/polarization for each sublook pair.
     if plot_spectrum:
-        for ind1 in range(len(sublooks)):
-            for ind2 in range(ind1 + 1, len(sublooks)):
-                xspec = xspecs[xspec_lut[ind1, ind2]][0]
+        for ind1, ind2, spectra in zip(sublook_pair_1, sublook_pair_2, xspec_values):
+            for channel, polarization in np.ndindex(ch_dim):
+                xspec = spectra[channel, polarization]
                 if krg_ml > 1:
                     xspec = drtls.smooth(xspec, krg_ml, axis=1)
                 if kaz_ml > 1:
                     xspec = drtls.smooth(xspec, kaz_ml, axis=0)
+                pol = polt[polarization]
+                stem = f'xspec_{ind1 + 1}{ind2 + 1}'
+                if num_ch > 1 or npol > 1:
+                    stem += f'_ch{channel}_{pol}'
                 fig, _ = plot_xspec(
                     kgrg, kaz, xspec, imag=True, vmax=xvmax, vmin=xvmin, ivmax=xivmax, avg=3, polar_grid=True,
-                    title_suffix=f' ({ind1 + 1}, {ind2 + 1})')
-                save_path = os.path.join(
-                    plot_path,
-                    f'xspec_{ind1 + 1}{ind2 + 1}.{plot_format}')
+                    title_suffix=f' ({ind1 + 1}, {ind2 + 1}), channel {channel}, {pol.upper()}')
+                save_path = os.path.join(plot_path, f'{stem}.{plot_format}')
                 finish_figure(fig, save_path, save=plot_save, show=plot_show)
 
 

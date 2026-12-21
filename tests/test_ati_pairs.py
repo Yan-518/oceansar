@@ -33,7 +33,7 @@ class ATIPairTests(unittest.TestCase):
                                   ['hh', 'vv'], np.arange(4), np.arange(3))
 
     def test_all_pairs_conversion_and_lag_averages(self):
-        correlations, lut, baselines = self.fixture()
+        correlations, lut, baselines = self.fixture([0., 2., 4., 6., 8.])
         ds = self.estimate(correlations, lut, baselines)
         self.assertEqual(ds.sizes['pair'], 10)
         np.testing.assert_array_equal(ds.lag_pair_count.values, [4, 3, 2, 1])
@@ -58,11 +58,33 @@ class ATIPairTests(unittest.TestCase):
                 self.assertEqual(saved.pair.values.tolist(), ds.pair.values.tolist())
             with patch('matplotlib.pyplot.show') as show:
                 plot_ati(ds, directory, show=True)
-            self.assertEqual(show.call_count, 18)  # 2 polarizations * (4 lags * 2 units + summary).
+            self.assertEqual(show.call_count, 2)
             self.assertTrue((Path(directory)/'ATI_lag_summary_vv.png').exists())
 
+    def test_heterogeneous_groups_plot_each_pair_at_its_signed_time_lag(self):
+        import matplotlib.pyplot as plt
+
+        ds = self.estimate(*self.fixture([1.1, 6.6, 4.4])).sel(polarization=['vv'])
+        self.assertNotIn('lag_dc', ds)
+        self.assertEqual(ds.sizes['pair'], 3)
+        lags = np.array([5.5, 3.3, -2.2])/15.
+        frequencies = np.array([37., 39., 40.])
+
+        def verify():
+            phase, velocity = plt.gcf().axes
+            np.testing.assert_allclose(phase.collections[0].get_offsets(),
+                                       np.column_stack((lags, 2*np.pi*frequencies*lags/1000)))
+            np.testing.assert_allclose(velocity.collections[0].get_offsets(),
+                                       np.column_stack((lags, -c*frequencies/(2*5e9))))
+            self.assertEqual([label.get_text() for label in phase.texts], ['0-1', '0-2', '1-2'])
+            self.assertEqual(velocity.get_xlabel(), 'Signed ATI time lag (ms)')
+
+        with patch('matplotlib.pyplot.show', side_effect=verify) as show:
+            plot_ati(ds, show=True)
+        show.assert_called_once()
+
     def test_missing_pairs_and_invalid_pixels(self):
-        correlations, lut, baselines = self.fixture()
+        correlations, lut, baselines = self.fixture([0., 2., 4., 6., 8.])
         correlations[lut[0, 0, 1, 0], 0, 0] = np.nan
         ds = self.estimate(correlations, lut, baselines)
         self.assertEqual(int(ds.lag_valid_pair_count.sel(lag=1, polarization='hh')[0, 0]), 3)
@@ -76,7 +98,7 @@ class ATIPairTests(unittest.TestCase):
             self.estimate(correlations, lut, baselines)
 
     def test_spatial_std_and_pair_matrix_layout(self):
-        correlations, lut, baselines = self.fixture()
+        correlations, lut, baselines = self.fixture([0., 2., 4., 6., 8.])
         variation = np.arange(12).reshape(4, 3) * .5
         for i in range(5):
             for j in range(i+1, 5):
@@ -142,11 +164,14 @@ class ATIPairTests(unittest.TestCase):
                     checked.append(axis)
         with patch('matplotlib.pyplot.show', side_effect=check_bounds):
             plot_ati_matrix(ati, show=True, bounds=bounds)
+            matrix_axes = len(checked)
             plot_ati(ati, show=True, bounds=bounds)
+            self.assertEqual(len(checked), matrix_axes)
             plot_dc(dc, show=True, bounds=bounds)
             plot_dc_summary(dc, show=True, bounds=bounds)
             plot_comparison(dc, ati, show=True)
-        self.assertGreater(len(checked), 40)
+        self.assertGreaterEqual(matrix_axes, 25)
+        self.assertGreaterEqual(len(checked), 35)
 
     def test_disk_backed_maps_match_array_estimator_across_strips(self):
         import pickle
@@ -170,7 +195,7 @@ class ATIPairTests(unittest.TestCase):
         rebuilt = magnitude * np.exp(1j*phase)
         expected = estimate_ati_pairs(rebuilt[(slice(None), *interior)], *args)
         layout, indices = ati_pair_coordinates(*args, len(correlations))
-        layout = layout.assign_coords(channel=np.arange(len(baselines)), lag=[1, 2])
+        layout = layout.assign_coords(channel=np.arange(len(baselines)))
         # Normalize the slice bounds as the production processor does.
         interior = (slice(3, correlations.shape[1]-3), slice(1, correlations.shape[2]-1))
 
@@ -187,12 +212,12 @@ class ATIPairTests(unittest.TestCase):
                 self.assertLess(len(pickle.dumps(actual, protocol=5)), 64_000)
                 xr.testing.assert_allclose(actual.drop_vars(['intensity', 'channel']), expected)
                 np.testing.assert_array_equal(actual.intensity, intensity[(Ellipsis, *interior)])
+                self.assertNotIn('lag_dc', actual)
             write_ati_archive(root/'statistics.npz', {'summary': [42.]}, root/'ati.nc',
-                              {'pair_doppler_hz': 'pair_dc', 'lag_doppler_hz': 'lag_dc'})
+                              {'pair_doppler_hz': 'pair_dc'})
             with np.load(root/'statistics.npz') as stats:
                 np.testing.assert_array_equal(stats['summary'], [42.])
                 np.testing.assert_allclose(stats['pair_doppler_hz'], expected.pair_dc)
-                np.testing.assert_allclose(stats['lag_doppler_hz'], expected.lag_dc)
 
     def test_coherence_scale_padding_and_quantization(self):
         from oceansar.radarsim.doppler_plots import coherence_lower_limit
