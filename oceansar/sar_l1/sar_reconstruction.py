@@ -117,17 +117,16 @@ def _common_sample_rate_factors(ambiguity_counts, upsample_factors,
 
 def _baseline_transfer_matrix(baselines, f_matrix, wavelength, sr0,
                               v_orbit, reference_baseline):
-    baseline_phase = (
-        baselines[None, :, None] ** 2 / (2 * wavelength * sr0)
-        + baselines[None, :, None] * f_matrix[:, None, :] / v_orbit
+    # Completing the square in the raw range phase gives a positive
+    # constant phase in addition to the negative Fourier delay phase.
+    quadratic_phase = (
+        (baselines**2 - reference_baseline**2) / (2 * wavelength * sr0)
     )
-    reference_phase = (
-        reference_baseline**2 / (2 * wavelength * sr0)
-        + reference_baseline * f_matrix / v_orbit
+    delay_phase = (
+        (baselines - reference_baseline)[None, :, None]
+        * f_matrix[:, None, :] / v_orbit
     )
-    return np.exp(-1j * np.pi * (
-        baseline_phase - reference_phase[:, None, :]
-    ))
+    return np.exp(1j * np.pi * (quadratic_phase[None, :, None] - delay_phase))
 
 
 def _reconstruct_group(raw_data, baselines, reference_baseline, K, prf,

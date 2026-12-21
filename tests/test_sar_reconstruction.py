@@ -47,8 +47,8 @@ class SARReconstructionTests(unittest.TestCase):
         baselines = np.array([1., 3.2, 5.4, 7.6, 9.8])
         wavelength, sr0, v_orbit = .24, 700e3, 7500.
         prf, frequency, count = 1000., 250., 128
-        phase = np.exp(-1j*np.pi*(baselines**2/(2*wavelength*sr0)
-                                  + baselines*frequency/v_orbit))
+        phase = np.exp(1j*np.pi*(baselines**2/(2*wavelength*sr0)
+                                 - baselines*frequency/v_orbit))
         raw = (phase[:, None] * np.exp(2j*np.pi*frequency*np.arange(count)/prf))[..., None]
         output_tone = np.exp(2j*np.pi*frequency*np.arange(2*count)/(2*prf))
 
@@ -61,24 +61,27 @@ class SARReconstructionTests(unittest.TestCase):
                 phasor = np.mean(result[32:-32, 0]/output_tone[32:-32])
                 np.testing.assert_allclose(phasor/abs(phasor), phase[0], atol=1e-10)
 
-    def test_transfer_matrix_subtracts_reference_baseline(self):
-        baselines = np.array([0., 2.2])
-        frequencies = np.array([[-500., 500.], [0., 1000.]])
+    def test_transfer_matrix_matches_stationary_raw_phase(self):
+        baselines = np.array([0., 2.2, 6.6, 8.8])
         wavelength = 0.24
         sr0 = 700e3
         v_orbit = 7500.
-        reference = 1.1
+        reference_index = 1
+        times = np.linspace(-1.6, 1.6, 8193)
+        range_rate = v_orbit**2 * times / sr0
+        range_offset = .5 * times * range_rate
+        sin_azimuth = -range_rate / v_orbit
+        # Form a stationary target using the raw generator's range phase
+        # and linear receive-baseline phase, with a smooth aperture.
+        aperture = np.exp(-.5 * (times / .2)**2)
+        target = aperture * np.exp(-4j * np.pi * range_offset / wavelength)
+        receive_phase = np.exp(-2j * np.pi * baselines[:, None] * sin_azimuth / wavelength)
+        zero_doppler = (receive_phase * target).sum(axis=1)
+        expected = np.angle(zero_doppler / zero_doppler[reference_index])
+
         transfer = sar_reconstruction._baseline_transfer_matrix(
-            baselines, frequencies, wavelength, sr0, v_orbit, reference)
-        source_phase = (
-            baselines[None, :, None] ** 2 / (2 * wavelength * sr0)
-            + baselines[None, :, None] * frequencies[:, None, :] / v_orbit)
-        reference_phase = (
-            reference**2 / (2 * wavelength * sr0)
-            + reference * frequencies / v_orbit)
-        expected = np.exp(
-            -1j * np.pi * (source_phase - reference_phase[:, None, :]))
-        np.testing.assert_allclose(transfer, expected)
+            baselines, np.zeros((1, 1)), wavelength, sr0, v_orbit, baselines[reference_index])
+        np.testing.assert_allclose(np.angle(transfer[0, :, 0]), expected, rtol=0, atol=1e-7)
 
     def test_writes_multiple_group_reconstructions_and_baselines(self):
         with tempfile.TemporaryDirectory() as directory:
