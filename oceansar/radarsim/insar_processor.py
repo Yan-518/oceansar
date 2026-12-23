@@ -119,7 +119,8 @@ def insar_process(cfg_file, proc_output_file, ocean_file, output_file, *, plot_s
     polt = metadata.polarizations(proc_content.__file__, proc_data.shape[1], cfg)
     inherited_attributes = {key: proc_content.__file__.getncattr(key) for key in
         ('processing_geometry', 'processed_doppler_bandwidth_hz', 'antenna_configuration',
-         'burst_image_length_m')
+         'burst_image_length_m', 'reconstruction_channel_groups',
+         'reconstruction_phase_reference_baselines', 'azimuth_coregistered')
         if key in proc_content.__file__.ncattrs()}
     acquisition_prf = metadata.scalar(proc_content.__file__, 'prf', positive=True)
     sr0 = proc_content.get('sr0')
@@ -157,6 +158,15 @@ def insar_process(cfg_file, proc_output_file, ocean_file, output_file, *, plot_s
     inc_angle = np.deg2rad(proc_content.get('inc_angle'))
     # print(f"Read inc_angle from proc file: {np.rad2deg(inc_angle)}")
     proc_content.close()
+    phase_baselines = b_ati
+    if 'reconstruction_phase_reference_baselines' in inherited_attributes:
+        references = json.loads(inherited_attributes['reconstruction_phase_reference_baselines'])
+        if not isinstance(references, list) or len(references) != num_ch:
+            raise ValueError('Reconstruction phase references must match the SLC channel dimension')
+        phase_baselines = np.asarray([baseline if ref is None else ref
+                                      for ref, baseline in zip(references, b_ati)], dtype=float)
+        if phase_baselines.shape != (num_ch,) or not np.isfinite(phase_baselines).all():
+            raise ValueError('Reconstruction phase references must be finite channel positions')
     if operation_mode == 'scansar' and reramp:
         raise ValueError(
             "ScanSAR InSAR coregistration requires reramp=False")
@@ -259,18 +269,17 @@ def insar_process(cfg_file, proc_output_file, ocean_file, output_file, *, plot_s
         print('Not enough edge-effect free image')
         return
 
-    # b_ati is the receive-antenna separation. In quasi-monostatic SAR the
-    # effective phase-center displacement is half this baseline.
-    inter_chan_shift_dist = 0.5 * b_ati / (v_orbit/prf)
-    # Subsample shift in azimuth
-    for chind in range(proc_data.shape[0]):
-        shift_dist = - inter_chan_shift_dist[chind]
-        shift_arr = np.exp(-2j * np.pi * shift_dist *
-                           np.roll(np.arange(az_size) - az_size/2,
-                                   int(-az_size / 2)) / az_size)
-        shift_arr = shift_arr.reshape((1, az_size, 1))
-        proc_data[chind] = np.fft.ifft(np.fft.fft(proc_data[chind], axis=1) *
-                                       shift_arr, axis=1)
+    # Align the reconstruction phase centres on the scene grid. A receive
+    # baseline contributes half its along-track displacement to the phase centre.
+    if inherited_attributes.get('azimuth_coregistered', 0) == 1:
+        print('Using existing azimuth coregistration')
+    else:
+        frequencies = np.fft.fftfreq(az_size, d=1/prf)
+        for ch, baseline in enumerate(phase_baselines):
+            if baseline != 0:
+                shift = np.exp(1j * np.pi * baseline * frequencies / v_orbit)
+                proc_data[ch] = np.fft.ifft(np.fft.fft(proc_data[ch], axis=1) *
+                                           shift[np.newaxis, :, np.newaxis], axis=1)
     # Flat earth
     if flatten:
         slant_range = sr0 + np.arange(rg_size) / rg_sampling * const.c/2
@@ -298,7 +307,7 @@ def insar_process(cfg_file, proc_output_file, ocean_file, output_file, *, plot_s
                     "ScanSAR flattening approximation")
             for ch in range(num_ch):
                 proc_data[ch] *= np.exp(
-                    1j * k0 * b_ati[ch] * sin_az
+                    1j * k0 * phase_baselines[ch] * sin_az
                 )[np.newaxis, :, np.newaxis]
     # First dimension is number of channels, second is number of pols
     ch_dim = proc_data.shape[0:2]
@@ -457,7 +466,7 @@ def insar_process(cfg_file, proc_output_file, ocean_file, output_file, *, plot_s
                    origin='lower',
                    vmin=vmin, vmax=vmax,
                    extent=image_extent,
-                   cmap='hsv')
+                   cmap='bwr')
         plt.xlabel('Ground range [m]')
         plt.ylabel('Azimuth [m]')
         plt.title("InSAR Phase")
@@ -487,7 +496,7 @@ def insar_process(cfg_file, proc_output_file, ocean_file, output_file, *, plot_s
         vmax = np.min([np.abs(phase_mean) + 4*phase_std, np.pi])
         utils.image(insar_phase, aspect='equal',
                     min=vmin,  max=vmax,
-                    cmap=utils.bwr_cmap, extent=image_extent,
+                    cmap='bwr', extent=image_extent,
                     xlabel='Ground range [m]', ylabel='Azimuth [m]',
                     title='XPOL Phase', cbar_xlabel='[rad]',
                     usetex=plot_tex, save=plot_save, save_path=save_path)

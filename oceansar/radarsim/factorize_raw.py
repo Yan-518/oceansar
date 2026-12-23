@@ -38,6 +38,15 @@ def nominal_raw_time_span(cfg, params, surface):
     return (params['sr0']*sine_span + surface.Ly) / params['v_ground']
 
 
+def bragg_azimuth_span(params, y):
+    """Return the symmetric ground-projected angle span for the Bragg LUT."""
+    az_start = params['az0']
+    az_end = az_start + (params['az_steps'] - 1) * params['t_step'] * params['v_ground']
+    max_az_offset = max(y[-1] - min(az_start, az_end),
+                        max(az_start, az_end) - y[0])
+    return 2 * np.arcsin(max_az_offset / params['gr0'])
+
+
 def factorization_scene_time(cfg, params, elapsed_time):
     """Return ocean time in seconds for elapsed generator time in seconds.
 
@@ -219,7 +228,7 @@ def factorize_raw_params(cfg, params, surface, info, internal_oversampling=8,
 def aggregate_factorized_raw(proc_raw_hh, proc_raw_vv, 
                             sr_surface_fct, sr_surface_fct_full,
                             params, surface, cfg, info, workers=4, *, out=None,
-                            track_blocks=None):
+                            track_blocks=None, report_block=None):
     """Interpolate block residual fields and restore their full range reference.
 
     Parameters
@@ -248,7 +257,10 @@ def aggregate_factorized_raw(proc_raw_hh, proc_raw_vv,
         full-rate references must carry their own block count in params.
     track_blocks : callable or None, optional
         Wrap the block iterator in an enclosing acquisition's progress tracker.
-        None displays the usual per-block progress bar.
+        None displays the usual per-block bar unless report_block is supplied.
+    report_block : callable or None, optional
+        Receive (block, nblocks, completed_steps, steps_per_block, activity)
+        as each reconstruction operation starts and after the block is added.
 
     Returns
     -------
@@ -260,8 +272,11 @@ def aggregate_factorized_raw(proc_raw_hh, proc_raw_vv,
     # Now we need to upsample, and restore the full RCM and phase
     # We will do this block by block, to save memory
     if track_blocks is None:
-        info.msg("Interpolate and restore full phase and RCM")
-        track_blocks = tqdm
+        if report_block is None:
+            info.msg("Interpolate and restore full phase and RCM")
+            track_blocks = tqdm
+        else:
+            track_blocks = iter
     nblocks = params["nblocks"]
     az_steps = params["az_steps"]
     if proc_raw_vv is None:
@@ -292,7 +307,17 @@ def aggregate_factorized_raw(proc_raw_hh, proc_raw_vv,
     #rg_freq = (np.fft.fftfreq(rg_samp_zp))[np.newaxis, np.newaxis, :]
     rg_freq = np.fft.fftfreq(rg_samp_zp).astype(np.float32)[np.newaxis, np.newaxis, :]
 
+    steps_per_block = 1 + 4*(int(do_hh) + int(do_vv))
+
+    def start_operation(label):
+        nonlocal operation
+        if report_block is not None:
+            report_block(b, nblocks, operation, steps_per_block, label)
+        operation += 1
+
     for b in track_blocks(range(nblocks)):
+            operation = 0
+            start_operation('range phase')
             # We need to restore the full RCM and phase for each block, and then aggregate
             # First we need to upsample the raw data for this block
             proc_raw_hh_b = None
@@ -313,29 +338,39 @@ def aggregate_factorized_raw(proc_raw_hh, proc_raw_vv,
                 # We are going to upsample this by zero-padding in the Fourier domain, which is equivalent to sinc interpolation in the time domain
                 # So, take block, fft in azimuth, zero-pad, ifft
                 proc_raw_hh_b = proc_raw_hh[:, :, b, :]
+                start_operation('HH azimuth FFT')
                 proc_raw_hh_block[:] = 0
                 proc_raw_hh_block[:,0:az_steps,0:rg_samp_zp] = params["n_pulses_b"] * sp.fft.fftshift(sp.fft.fft(proc_raw_hh_b, axis=1, workers=workers), axes=(1,))
+                start_operation('HH azimuth interpolation')
                 proc_raw_hh_block = sp.fft.ifft(np.roll(proc_raw_hh_block, shift=-int(az_steps/2), axis=1), axis=1, workers=workers)
                 # Now we need to restore the RCM and phase for this block, which is equivalent to multiplying by a complex exponential in the time domain
                 # The RCM is given by sr_surface_fct[b], and the phase is given
+                start_operation('HH range FFT')
                 proc_raw_hh_block *= phasor_b[np.newaxis,:,np.newaxis]
                 proc_raw_hh_block = sp.fft.fft(proc_raw_hh_block, axis=2, workers=workers)
                 proc_raw_hh_block *=  range_phasor_b
+                start_operation('HH range IFFT and add')
                 proc_raw_hh_block = sp.fft.ifft(proc_raw_hh_block, axis=2, workers=workers)
                 proc_raw_hh_full += (proc_raw_hh_block if out is None else
                                      proc_raw_hh_block[:, crop_start:crop_stop, :rg_samp])
                 
             if do_vv:
                 proc_raw_vv_b = proc_raw_vv[:, :, b, :]
+                start_operation('VV azimuth FFT')
                 proc_raw_vv_block[:] = 0
                 proc_raw_vv_block[:,0:az_steps,0:rg_samp_zp] = params["n_pulses_b"] * sp.fft.fftshift(sp.fft.fft(proc_raw_vv_b, axis=1, workers=workers), axes=(1,))
+                start_operation('VV azimuth interpolation')
                 proc_raw_vv_block = sp.fft.ifft(np.roll(proc_raw_vv_block, shift=-int(az_steps/2), axis=1), axis=1, workers=workers)
+                start_operation('VV range FFT')
                 proc_raw_vv_block *= phasor_b[np.newaxis,:,np.newaxis]
                 proc_raw_vv_block = sp.fft.fft(proc_raw_vv_block, axis=2, workers=workers)
                 proc_raw_vv_block *=  range_phasor_b
+                start_operation('VV range IFFT and add')
                 proc_raw_vv_block = sp.fft.ifft(proc_raw_vv_block, axis=2, workers=workers)
                 proc_raw_vv_full += (proc_raw_vv_block if out is None else
                                      proc_raw_vv_block[:, crop_start:crop_stop, :rg_samp])
+            if report_block is not None:
+                report_block(b, nblocks, operation, steps_per_block, 'accumulated')
     if out is not None:
         return out
     if do_hh:

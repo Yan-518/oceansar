@@ -7,6 +7,7 @@ import xarray as xr
 from scipy import fft as sp_fft
 
 from oceansar import constants, ocs_io
+from oceansar.ocs_io import product_metadata as metadata
 from oceansar.l2_processing_core.dc_estimator import _pair_mask, _taper_weights
 from oceansar.l2_processing_core.dc_response import (
     correct_dc_response, doppler_response, pool_doppler_response,
@@ -57,7 +58,7 @@ def write_scansar_dc_metadata(cfg, proc_file, *, ghist, look, frequencies,
     raw_az_size : int
         Input pulse count before processing zero padding.
     fs_az : float
-        Input/focused azimuth sampling frequency in Hz.
+        Input azimuth sampling frequency in Hz, before any SLC decimation.
     v_ground : float
         Ground-track velocity in m/s.
 
@@ -82,7 +83,7 @@ def write_scansar_dc_metadata(cfg, proc_file, *, ghist, look, frequencies,
     # A deliberately retained noise-only image region may extend beyond the
     # simulated scene. Model the actual SLC coordinates, not ocean.Ly.
     image_start = float(proc_file.get('az0')) / v_ground
-    image_stop = image_start + (dataset['slc_r'].shape[-2]-1)/fs_az
+    image_stop = image_start + (dataset['slc_r'].shape[-2]-1)/metadata.azimuth_sampling(dataset)
     image_half_span = max(abs(image_start), abs(image_stop))
     extent = max(fs_az, 2*v_eff**2*image_half_span
                  / (constants.c/f0*float(proc_file.get('sr0')))
@@ -147,9 +148,9 @@ def scansar_response_model(cfg, reader, *, channel=0):
     """
     source = reader.__file__
     scalar = lambda name: float(np.asarray(reader.get(name)).item())
-    from oceansar.ocs_io import product_metadata as metadata
     fs = metadata.azimuth_sampling(source)
-    model = dict(fs=fs, f0=scalar('f0'), v_ground=scalar('v_ground'),
+    processing_fs = float(getattr(source, 'azimuth_focusing_sample_rate_hz', fs))
+    model = dict(fs=fs, processing_fs=processing_fs, f0=scalar('f0'), v_ground=scalar('v_ground'),
                  sr0=scalar('sr0'), rg_sampling=scalar('rg_sampling'),
                  az0=scalar('az0'), reramp=bool(scalar('reramp')), cache={})
     version = getattr(source, 'dc_response_model', '')
@@ -183,8 +184,8 @@ def scansar_response_model(cfg, reader, *, channel=0):
         v_eff = estimate_effective_velocity(cfg, incidence, ghist=geometry)
         _, look, _ = reference_point_geometry(cfg, incidence)
         raw_path = Path(cfg.sim.path)/cfg.sim.raw_file
-        raw_count = int(np.floor(float(cfg.mode.t_burst)*float(cfg.mode.prf)))
-        raw_fs = float(cfg.mode.prf)
+        raw_count = int(np.floor(float(cfg.mode.t_burst)*processing_fs))
+        raw_fs = processing_fs
         raw_start = -float(cfg.mode.t_burst)/2
         if raw_path.exists():
             raw = ocs_io.RawFile(str(raw_path), 'r')
@@ -198,21 +199,21 @@ def scansar_response_model(cfg, reader, *, channel=0):
         if rg_count is None:
             rg_count, _, _ = range_processing_grid(
                 geometry, look, source['slc_r'].shape[-1],
-                scalar('rg_sampling'), fs, model['f0'])
+                scalar('rg_sampling'), processing_fs, model['f0'])
         far_range = model['sr0'] + (rg_count-1)*constants.c/(2*scalar('rg_sampling'))
         minimum_rate = 2*v_eff**2/((constants.c/model['f0'])*far_range)
         _, minimum_fft, _ = scansar_azimuth_grid(
-            cfg.ocean.Ly, getattr(cfg.mode, 'image_length', None), fs,
-            model['v_ground'], int(np.ceil(raw_count*fs/raw_fs)),
+            cfg.ocean.Ly, getattr(cfg.mode, 'image_length', None), processing_fs,
+            model['v_ground'], int(np.ceil(raw_count*processing_fs/raw_fs)),
             doppler_rate=minimum_rate,
             full_image=getattr(cfg.processing, 'scansar_full_image', False))
         saved_size = getattr(source, 'azimuth_fft_size', None)
         n = (int(saved_size) if saved_size is not None else
              processing_azimuth_fft_size(cfg, minimum_fft,
                  sp_fft.next_fast_len(minimum_fft, real=False)))
-        processing_f = sp_fft.fftfreq(n, 1/fs)
+        processing_f = sp_fft.fftfreq(n, 1/processing_fs)
         order = np.argsort(processing_f)
-        extent = max(fs, 2*v_eff**2*(cfg.ocean.Ly/2/model['v_ground'])
+        extent = max(processing_fs, 2*v_eff**2*(cfg.ocean.Ly/2/model['v_ground'])
                      / (constants.c/model['f0']*model['sr0']) + cfg.processing.doppler_bw/2 + 150.)
         f = np.linspace(-extent, extent, 8193)
         power, _ = _antenna_model(cfg, geometry, look, f, model['f0'], antennas)
@@ -232,6 +233,7 @@ def scansar_response_model(cfg, reader, *, channel=0):
 def _spectral_nodes(model, times, ranges, lag, samples, shift=0.):
     wavelength = constants.c/model['f0']
     velocity = model['v_eff']
+    processing_fs = model.get('processing_fs', model['fs'])
     rate = lambda t: 2*velocity**2*t/(wavelength*np.hypot(ranges, velocity*t))
     # Deramping subtracts the centroid of the selected geometric passband.
     hybrid_bandwidth = model.get('hybrid_bandwidth')
@@ -246,7 +248,7 @@ def _spectral_nodes(model, times, ranges, lag, samples, shift=0.):
         b = scansar_hybrid_deramp_frequency(times, *hybrid_geometry)
     low = -rate(model['stop']-times)-b
     high = -rate(model['start']-times)-b
-    unaliased_support = high-low < model['fs']
+    unaliased_support = high-low < processing_fs
     low, high = np.maximum(low, -model['fs']/2), np.minimum(high, model['fs']/2)
     usable = (high > low) & unaliased_support
     high = np.where(usable, high, low+1e-6)
@@ -272,9 +274,9 @@ def _spectral_nodes(model, times, ranges, lag, samples, shift=0.):
     usable &= ((physical-shift).min(axis=1) >= model['f'][0]) & ((physical-shift).max(axis=1) <= model['f'][-1])
     power = np.interp(physical-shift, model['f'], model['power'])
     derivative = -np.interp(physical-shift, model['f'], model['derivative'])
-    wrapped = (physical+model['fs']/2) % model['fs']-model['fs']/2
-    equalizer = np.interp(wrapped, model['processing_f'], model['inverse'], period=model['fs'])
-    window = np.interp(u, model['processing_f'], model['window'], period=model['fs'])
+    wrapped = (physical+processing_fs/2) % processing_fs-processing_fs/2
+    equalizer = np.interp(wrapped, model['processing_f'], model['inverse'], period=processing_fs)
+    window = np.interp(u, model['processing_f'], model['window'], period=processing_fs)
     multiplier = equalizer*window*usable[:, None]
     frequency = u
     if model['reramp']:
@@ -379,6 +381,7 @@ def annotate_scansar_crlb(ds, model, valid_mask, *, range_resolution_m,
         [len(a)*spacing[1]/range_resolution_m for a in xbins], indexing='ij')
     wavelength = constants.c/model['f0']
     velocity = model['v_eff']
+    processing_fs = model.get('processing_fs', model['fs'])
     fraction = np.linspace(0., 1., int(frequency_samples))
     cache = model.setdefault('crlb_cache', {})
     geometry_valid = (model['geometry_valid'] and
@@ -404,8 +407,8 @@ def annotate_scansar_crlb(ds, model, valid_mask, *, range_resolution_m,
                 rate = lambda t: 2*velocity**2*t/(wavelength*np.hypot(ranges, velocity*t))
                 b = rate(times)
                 low, high = -rate(model['stop']-times)-b, -rate(model['start']-times)-b
-                if (np.any(high <= low) or np.any(high-low >= model['fs'])
-                        or np.any(low < -model['fs']/2) or np.any(high > model['fs']/2)):
+                if (np.any(high <= low) or np.any(high-low >= processing_fs)
+                        or np.any(low < -processing_fs/2) or np.any(high > processing_fs/2)):
                     cache[key] = (None, 4)
                 else:
                     f = low[:, None]+(high-low)[:, None]*fraction

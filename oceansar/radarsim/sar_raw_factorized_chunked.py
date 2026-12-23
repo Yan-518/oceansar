@@ -44,6 +44,7 @@ from oceansar.surfaces.scene import SurfaceScene, periodic_azimuth_length
 from oceansar.swell_spec import dir_swell_spec as s_spec
 from oceansar.radarsim.factorize_raw import (
     aggregate_factorized_raw,
+    bragg_azimuth_span,
     factorize_raw_params,
     factorization_scene_time,
     factorization_current_range,
@@ -407,10 +408,7 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
     simpar['v_ground'] = v_ground
     parameter_builder = factorize_raw_params if factorization is None else factorization.parameters
     simpar = parameter_builder(cfg, simpar, geometry_surface, info)
-    # Get range of azimut angles to intialize Bragg model..
-    # TODO
-    # angular range
-    az_span = (simpar["t_span"] * v_ground + ocean_scene.Ly) /gr0
+    az_span = bragg_azimuth_span(simpar, ocean_scene.y)
 
     # Number of RG samples
     max_sr = np.max(sr) + wh_tol + (np.max(ocean_scene.y) + (simpar["t_span"]/2.)*v_ground)**2./(2.*sr0)
@@ -496,7 +494,7 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
                 cfg, simpar, geometry_surface, t_now, sin_inc[0, 0], sin_az)
         return history
 
-    def compute_profiles(region, track_steps=None):
+    def compute_profiles(region, report_pulse=None):
         """Build coarse profiles and scattering caches for one global row region."""
         ny = region.stop - region.start
         nblocks = ny // block_rows
@@ -512,10 +510,11 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
                          shared_scatterers_p.for_rows(region, surface.Nx, bragg_row_seed_p))
             rndscat_m = (shared_scatterers_m if period is None else
                          shared_scatterers_m.for_rows(region, surface.Nx, bragg_row_seed_m))
-        if track_steps is None:
+        steps = range(simpar['az_steps'])
+        if report_pulse is None:
             info.msg('Computing profiles for rows %d:%d' % (region.start, region.stop))
-            track_steps = tqdm
-        for az_step in track_steps(range(simpar['az_steps'])):
+            steps = tqdm(steps)
+        for az_step in steps:
             t_now = az_step * simpar['t_step']
             az_now = simpar['az0'] + t_now * v_ground
             scene_time = factorization_scene_time(cfg, simpar, t_now)
@@ -528,7 +527,11 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
             update_rcs = scat_bragg_enable and (
                 last_rcs_time < 0 or (not cfg.ocean.frozen_ocean
                                      and (t_now - last_rcs_time) > ocean_dt))
+            completed = 0
+            pulse_work = nblocks * (int(update_rcs) + num_ch*len(profiles))
             if update_rcs:
+                if report_pulse is not None:
+                    report_pulse(az_step, completed, pulse_work, f'Bragg · blocks 0/{nblocks}')
                 # The surface provider evaluates the Fourier period once per
                 # scene time. Cache RCS on the physical rows of this region.
                 rcs_fields = ('Diffx', 'Diffy', *hmtf.fields)
@@ -553,10 +556,15 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
                             storage = np.empty(tuple(shape[i] for i in order), dtype=power.dtype)
                             rcs_cache[name] = storage.transpose(np.argsort(order))
                         rcs_cache[name][:, rows, :] = power
+                    if report_pulse is not None:
+                        completed += stop - first
+                        report_pulse(az_step, completed, pulse_work, f'Bragg · blocks {stop}/{nblocks}')
                 last_rcs_time = t_now
             bragg_nrcs = ({name: np.sum(rcs_cache[name]) / surface_area for name in profiles}
                           if scat_bragg_enable else {})
 
+            if report_pulse is not None:
+                report_pulse(az_step, completed, pulse_work, f'range profiles · blocks 0/{nblocks}')
             for first in range(0, nblocks, blocks_per_chunk):
                 stop = min(first + blocks_per_chunk, nblocks)
                 row_start, row_stop = first * block_rows, stop * block_rows
@@ -656,6 +664,10 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
                                                sinc_ovs, row_profiles, rg_only=True)
                         profiles[name][ch, az_step, first:stop] = np.sum(
                             row_profiles.reshape(stop-first, block_rows, rg_samp), axis=1)
+                        if report_pulse is not None:
+                            completed += stop - first
+                            report_pulse(az_step, completed, pulse_work,
+                                         f'{name.upper()} ch {ch+1}/{num_ch} · blocks {stop}/{nblocks}')
 
             # Use the same specular-then-Bragg additions as the reference.
             # HH and VV receive identical specular field AND power, while
@@ -669,48 +681,70 @@ def sar_raw_factorized_chunked(cfg_file, output_file, ocean_file, reuse_ocean_fi
 
         return profiles.get('hh'), profiles.get('vv'), coarse_reference
 
-    if period is None:
+    if factorization is not None:
         region = slice(0, ocean_scene.Ny)
         full_reference = reference_history(region)
         sr_pt_reference = full_reference[:, sr_pt_block].copy()
         proc_raw_hh, proc_raw_vv, coarse_reference = compute_profiles(region)
-        aggregate = aggregate_factorized_raw if factorization is None else factorization.aggregate
-        proc_raw_hh, proc_raw_vv = aggregate(
+        proc_raw_hh, proc_raw_vv = factorization.aggregate(
             proc_raw_hh, proc_raw_vv, coarse_reference, full_reference,
             simpar, surface, cfg, info, workers=cfg.sim.nworkers)
         del full_reference, coarse_reference
     else:
-        raw_shape = (num_ch, simpar['output_az_steps'], rg_samp)
-        output = tuple(np.zeros(raw_shape, dtype=np.complex64) if enabled else None
-                       for enabled in (do_hh, do_vv))
-        regions = tuple(ocean_scene.factorization_regions(block_rows))
-        # Count three passes over the global rows. This measures work completed,
-        # with no time-based ETA because the passes have different costs.
+        if period is None:
+            output = None
+            regions = (slice(0, ocean_scene.Ny),)
+        else:
+            raw_shape = (num_ch, simpar['output_az_steps'], rg_samp)
+            output = tuple(np.zeros(raw_shape, dtype=np.complex64) if enabled else None
+                           for enabled in (do_hh, do_vv))
+            regions = tuple(ocean_scene.factorization_regions(block_rows))
+        # Three passes over the global rows. The percentage measures work
+        # completed, and each pass reports the smaller operations it finishes.
         with tqdm(total=3*ocean_scene.Ny, desc='SAR raw echoes', dynamic_ncols=True,
-                  bar_format='{desc}: {percentage:5.1f}%|{bar}| [{elapsed}{postfix}]') as progress:
+                  miniters=0, mininterval=.5,
+                  bar_format='{desc}: {percentage:6.2f}%|{bar}| [{elapsed}{postfix}]') as progress:
             for index, region in enumerate(regions, 1):
                 region_rows = region.stop - region.start
+                region_label = f'region {index}/{len(regions)}'
+                coarse_steps = simpar['az_steps']
 
-                def track(steps, phase, label):
-                    progress.set_postfix_str(f'region {index}/{len(regions)} · {label}')
+                def start_pass(label):
+                    progress.set_postfix_str(f'{region_label} · {label}')
+
+                def report(phase, fraction, detail):
+                    progress.set_postfix_str(f'{region_label} · {detail}', refresh=False)
+                    target = 3*region.start + (phase + fraction)*region_rows
+                    progress.update(target - progress.n)
+
+                def track_references(steps):
+                    total = len(steps)
                     for count, step in enumerate(steps, 1):
                         yield step
-                        completed = 3*region.start + (phase + count/len(steps))*region_rows
-                        progress.update(completed - progress.n)
+                        report(0, count/total, f'range references {count}/{total}')
 
-                full_reference = reference_history(
-                    region, lambda steps: track(steps, 0, 'range references'))
+                def report_pulse(step, done, total, label):
+                    report(1, (step + done/total)/coarse_steps,
+                           f'coarse pulse {step+1}/{coarse_steps} · {label}')
+
+                def report_block(block, nblocks, step, steps, label):
+                    report(2, (block + step/steps)/nblocks,
+                           f'reconstruct and add · block {block+1}/{nblocks} · {label}')
+
+                start_pass('range references')
+                full_reference = reference_history(region, track_references)
                 if region.start <= sr_pt_y < region.stop:
                     sr_pt_reference = full_reference[:, sr_pt_block - region.start//block_rows].copy()
-                hh, vv, coarse_reference = compute_profiles(
-                    region, lambda steps: track(steps, 1, 'coarse profiles'))
-                regional_params = dict(simpar, nblocks=region_rows//block_rows)
-                aggregate_factorized_raw(
+                start_pass('coarse profiles · setup')
+                hh, vv, coarse_reference = compute_profiles(region, report_pulse)
+                regional_params = (simpar if period is None else
+                                   dict(simpar, nblocks=region_rows//block_rows))
+                start_pass('reconstruct and add · setup')
+                proc_raw_hh, proc_raw_vv = aggregate_factorized_raw(
                     hh, vv, coarse_reference, full_reference, regional_params,
                     geometry_surface, cfg, info, workers=cfg.sim.nworkers, out=output,
-                    track_blocks=lambda steps: track(steps, 2, 'reconstruct and add'))
+                    report_block=report_block)
                 del hh, vv, coarse_reference, full_reference
-        proc_raw_hh, proc_raw_vv = output
     sr_pt_history = drtls.quadresample(
         sr_pt_history,
         np.arange(simpar["az_steps"]*simpar["n_pulses_b"])/simpar["n_pulses_b"],

@@ -38,6 +38,7 @@ from oceansar.surfaces.scene import periodic_azimuth_length
 from oceansar.swell_spec import dir_swell_spec as s_spec
 from oceansar.radarsim.factorize_raw import (
     aggregate_factorized_raw,
+    bragg_azimuth_span,
     factorize_raw_params,
     factorization_scene_time,
     factorization_current_range,
@@ -450,10 +451,7 @@ def sar_raw_standard(cfg_file, output_file, ocean_file, reuse_ocean_file=False,
     simpar['v_ground'] = v_ground
     parameter_builder = factorize_raw_params if factorization is None else factorization.parameters
     simpar = parameter_builder(cfg, simpar, surface, info)
-    # Get range of azimut angles to intialize Bragg model..
-    # TODO 
-    # angular range
-    az_span = (simpar["t_span"] * v_ground + surface.Ly) /gr0
+    az_span = bragg_azimuth_span(simpar, surface.y)
 
     # Number of RG samples
     max_sr = np.max(sr) + wh_tol + (np.max(surface.y) + (simpar["t_span"]/2.)*v_ground)**2./(2.*sr0)

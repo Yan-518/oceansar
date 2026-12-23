@@ -9,13 +9,23 @@ MODE_FIELDS = dict(mode='mode', inc_angle='inc_angle', pol='pol', prf='PRF',
 PROCESSING_FIELDS = dict(doppler_bw='proc_bw', az_weighting='proc_tapering')
 
 
+def subswath_index(mode):
+    """Convert the configured one-based subswath number to an array index."""
+    number = getattr(mode, 'subswath', 1)
+    if (isinstance(number, (bool, np.bool_))
+            or not isinstance(number, (int, float, np.integer, np.floating))
+            or not np.isfinite(number) or number < 1 or int(number) != number):
+        raise ValueError('mode.subswath must be a positive integer (use 1 for the first subswath)')
+    return int(number) - 1
+
+
 def selected(value, index, name):
     """Return a scalar or zero-based subswath entry from a one-dimensional value."""
     values = np.asarray(value)
     if values.ndim == 0:
         return values.item()
     if values.ndim != 1 or not 0 <= index < values.size:
-        raise ValueError(f'{name} must be scalar or cover subswath {index}')
+        raise ValueError(f'{name} must be scalar or cover subswath {index + 1}')
     return values[index].item()
 
 
@@ -25,9 +35,9 @@ def resolve_acquisition(cfg):
     Parameters
     ----------
     cfg : ConfigFile or namespace
-        mode.definition names the definition; mode.subswath selects its zero-
-        based entry. Only these selectors belong in a named-mode [mode]
-        section. Definition fields supply all acquisition and processing-band
+        mode.definition names the definition and mode.subswath selects its
+        one-based entry (default 1). Only these selectors belong in a named-mode
+        [mode] section. Definition fields supply all acquisition and processing-band
         settings. ConfigFile calls this after loading an optional system file.
 
     Returns
@@ -48,10 +58,7 @@ def resolve_acquisition(cfg):
     if duplicate:
         raise ValueError(f'Move {", ".join(sorted(duplicate))} from [mode] into [{name}]')
     definition = getattr(cfg, name)
-    index = getattr(selector, 'subswath', 0)
-    if isinstance(index, bool) or not np.isfinite(index) or int(index) != index or index < 0:
-        raise ValueError('mode.subswath must be a nonnegative integer')
-    index = int(index)
+    index = subswath_index(selector)
     get = lambda key: selected(getattr(definition, key), index, f'{name}.{key}')
     for key in ('mode', 'inc_angle', 'pol', 'PRF', 'pulse_bw', 'over_fs', 'proc_bw', 'proc_tapering'):
         if not hasattr(definition, key):
@@ -129,7 +136,7 @@ def set_mode_parameter(cfg, field, value):
         return cfg
     source = (MODE_FIELDS | PROCESSING_FIELDS)[field]
     definition = getattr(cfg, name)
-    index = int(getattr(cfg.mode, 'subswath', 0))
+    index = subswath_index(cfg.mode)
     current = np.asarray(getattr(definition, source, value))
     count = max([1]+[np.asarray(getattr(definition, key)).size for key in ('PRF', 'inc_angle')])
     if current.ndim == 0 and count == 1:

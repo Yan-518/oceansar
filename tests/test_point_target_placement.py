@@ -27,7 +27,7 @@ class PointTargetPlacementTests(unittest.TestCase):
                          ((2, 10, 18), (2, 10, 18)))
 
     def test_selected_subswath_limits_range(self):
-        cfg = self.config(definition='test', subswath=1)
+        cfg = self.config(definition='test', subswath=2)
         cfg.test = NS(inc_near=[20., 29.8], inc_far=[21., 30.3])
         axis = np.linspace(-20000, 20000, 401)
         xi, _ = point_target_indices(cfg, axis, axis)
